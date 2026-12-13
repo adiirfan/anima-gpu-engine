@@ -17,6 +17,9 @@
 // mode "krea" <rows to drop>: Krea 2's reader (Qwen3-VL-4B's language half), as ComfyUI's Krea2 text encoder: the
 //   stream just before layers 2, 5, 8, ..., 35 (= "l_out-1/4/.../34"), no norm, side by side per row; the first
 //   <rows to drop> rows (the system turn and "<|im_start|>user\n") are left out -> <out>/ctx.f32 (T' x 12*n_embd)
+// mode "ideogram": Ideogram 4.6's reader (Qwen3-VL-8B's language half), as ComfyUI's Ideogram4 text encoder: the
+//   output of layers 0, 3, 6, ..., 33 and 35 (= "l_out-0/3/.../33/35"), no norm, INTERLEAVED per row: number
+//   h * 13 + k is tap k's number h (ComfyUI's permute(0, 2, 3, 1)) -> <out>/ctx.f32 (T x 13*n_embd)
 // mode "anima" <adapter.gguf> <T5 ids: int32> <T5 weights: float32>: "last", then Anima's prompt adapter
 //   (anima_adapter.h) -> <out>/ctx.f32 (256 x 1024, rows past the T5 prompt zero)
 // Exit code 0 on success.
@@ -38,7 +41,7 @@ struct Taps {
 };
 
 // modes that read their rows through the tensor callback (and need the full graph); the others use the final norm
-static bool tapped_mode(const std::string &m) { return m == "klein" || m == "qimg" || m == "krea"; }
+static bool tapped_mode(const std::string &m) { return m == "klein" || m == "qimg" || m == "krea" || m == "ideogram"; }
 
 static bool onTensor(struct ggml_tensor *t, bool ask, void *ud) {
     auto *tp = (Taps *)ud;
@@ -58,7 +61,7 @@ static bool onTensor(struct ggml_tensor *t, bool ask, void *ud) {
 
 int main(int argc, char **argv) {
     if (argc < 6) {
-        fprintf(stderr, "usage: %s <reader.gguf> <ids file> <out dir> <threads> <klein|last|anima> [adapter.gguf t5 ids t5 weights]\n", argv[0]);
+        fprintf(stderr, "usage: %s <reader.gguf> <ids file> <out dir> <threads> <klein|last|qimg|krea|ideogram|anima> [adapter.gguf t5 ids t5 weights]\n", argv[0]);
         return 1;
     }
     const std::string out = argv[3], mode = argv[5];
@@ -97,6 +100,7 @@ int main(int argc, char **argv) {
     Taps taps;
     if (mode == "klein") taps.names = {"l_out-8", "l_out-17", "l_out-26"};
     else if (mode == "krea") for (int l = 1; l <= 34; l += 3) taps.names.push_back("l_out-" + std::to_string(l));
+    else if (mode == "ideogram") { for (int l = 0; l <= 33; l += 3) taps.names.push_back("l_out-" + std::to_string(l)); taps.names.push_back("l_out-35"); }
     else if (mode == "qimg") taps.names = {};   // set once the model's layer count is known
     else if (mode == "last" || mode == "anima") taps.names = {"result_norm"};   // filled from the embeddings below
     else { fprintf(stderr, "unknown mode %s\n", mode.c_str()); return 1; }
@@ -192,9 +196,16 @@ int main(int argc, char **argv) {
     }
     const size_t K = taps.names.size(), RW = K * E;
     std::vector<float> o(T * RW);
-    for (size_t r = 0; r < T; r++)
-        for (size_t k = 0; k < K; k++)
-            memcpy(&o[r * RW + k * E], &taps.rows[taps.names[k]][r * E], E * sizeof(float));
+    if (mode == "ideogram")
+        for (size_t k = 0; k < K; k++) {
+            const float *src = taps.rows[taps.names[k]].data();
+            for (size_t r = 0; r < T; r++)
+                for (size_t h = 0; h < (size_t)E; h++) o[r * RW + h * K + k] = src[r * E + h];
+        }
+    else
+        for (size_t r = 0; r < T; r++)
+            for (size_t k = 0; k < K; k++)
+                memcpy(&o[r * RW + k * E], &taps.rows[taps.names[k]][r * E], E * sizeof(float));
     if (mode == "anima") {
         if (argc < 9) { fprintf(stderr, "anima needs <adapter.gguf> <T5 ids> <T5 weights>\n"); return 1; }
         std::vector<int32_t> t5; std::vector<float> t5w;
@@ -220,7 +231,7 @@ int main(int argc, char **argv) {
         drop = argc > 6 ? (size_t)atol(argv[6]) : 0;
         if (drop >= T) { fprintf(stderr, "dropping %zu of %zu rows leaves none\n", drop, T); return 1; }
     }
-    const std::string path = out + (mode == "klein" || mode == "krea" ? "/ctx.f32" : "/hidden.f32");
+    const std::string path = out + (mode == "klein" || mode == "krea" || mode == "ideogram" ? "/ctx.f32" : "/hidden.f32");
     FILE *f = fopen(path.c_str(), "wb");
     const size_t keep = (T - drop) * RW;
     if (!f || fwrite(o.data() + drop * RW, sizeof(float), keep, f) != keep) { fprintf(stderr, "cannot write %s\n", path.c_str()); return 1; }
