@@ -1,0 +1,34 @@
+#version 450
+// LoRA (vkops.h): Z = the layer's ending applied to S + L (S: the layer's own multiply, L: the LoRA's; rows of C
+// channels, Z rows ldz apart). mode 0 plain, 1 GELU, 6 tanh GELU; 4 SwiGLU and 5 MOSS's pair on rows stored as
+// [gate 8][up 8] per 16 (Z then has C / 2 channels). Launch (Z channels / 64, N).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer SB { float16_t S[]; };
+layout(std430, binding = 1) readonly buffer LB { float16_t L[]; };
+layout(std430, binding = 2) writeonly buffer ZB { float16_t Z[]; };
+layout(push_constant) uniform PC { uint N, C, ldz, mode; } p;
+float erf_(float x) {   // Abramowitz & Stegun 7.1.26, as in epi.glsl
+    const float s = sign(x); x = abs(x);
+    const float t = 1.0 / (1.0 + 0.3275911 * x);
+    const float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+    return s * y;
+}
+float at(uint t, uint c) { return float(S[t * p.C + c]) + float(L[t * p.C + c]); }
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    const bool glu = p.mode == 4 || p.mode == 5;
+    if (t >= p.N || c >= (glu ? p.C / 2 : p.C)) return;
+    float z;
+    if (glu) {
+        const uint k = c / 8 * 16 + c % 8;
+        const float g = at(t, k), u = at(t, k + 8);
+        z = p.mode == 4 ? g / (1.0 + exp(-g)) * u : 4.0 * tanh(g * 0.25) / (1.0 + exp(-g)) * (25.0 * tanh(u * 0.04));
+    } else {
+        z = at(t, c);
+        if (p.mode == 1) z = 0.5 * z * (1.0 + erf_(z * 0.70710678));
+        else if (p.mode == 6) z = 0.5 * z * (1.0 + tanh(0.7978845608 * (z + 0.044715 * z * z * z)));
+    }
+    Z[t * p.ldz + c] = float16_t(z);
+}
