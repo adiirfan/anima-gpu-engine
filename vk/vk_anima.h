@@ -2,6 +2,7 @@
 // recorded once and replayed.   env: CEN=<table>.cen, DRAW=1 (whole picture)
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 
 namespace anima {
 
@@ -100,8 +101,15 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
     // ---- graph 1: the prompt's keys / values (once per picture) ----
     vk::Graph gctx; G = &gctx;
     for (int i = 0; i < NB; i++) {
-        const std::string b = std::to_string(i) + ".";
-        mulh(0, "gemm ctx", 0, R(Xc), R(wh(b + "ca_kv")), R(KVc), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
+        const std::string b = std::to_string(i) + ".", kv = b + "ca_kv";
+        if (LoraTab *L = loraFor(kv)) {   // its LoRA (an fp16 table): x A^T from the prompt, joined as for the 8-bit ones
+            loraIn = LoraIn{2, R(Xc), {}, {}, {}, CTXD, CTXD, LK, 1e-6f, false};
+            loraA(*L, kv, LK);
+            loraGrow(loraS, (size_t)pad64(LK) * 2 * Dm * 2);
+            mulh(0, "gemm ctx", 0, R(Xc), R(wh(kv)), R(loraS), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
+            loraB(*L, 0, R(dummy), R(dummy), LK, 2 * Dm, 2 * Dm);
+            loraEnd(R(loraS), R(loraL), R(KVc), LK, 2 * Dm, 2 * Dm, 0);
+        } else mulh(0, "gemm ctx", 0, R(Xc), R(wh(kv)), R(KVc), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
         prep(R(KVc), 2 * Dm, 0, R(wf(b + "ca_kn")), R(bP), R(bQ), R(CK[i]), LK, LK, HEADS, true, false, 1.0f, "prep ck");
         prep(R(KVc), 2 * Dm, Dm, R(dummy), R(bP), R(bQ), R(CV[i]), LK, LK, HEADS, false, false, 1.0f, "prep cv");
     }
@@ -180,26 +188,32 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
         std::vector<float> sg = exists("sigmas.f32") ? rdf(Rd + "/sigmas.f32") : std::vector<float>();
         const int steps = sg.size() > 1 ? (int)sg.size() - 1 : atoi(getenv("DRAW"));
         auto shf = [](double t) { return 3 * t / (1 + 2 * t); };
-        double total = 0;
-        for (int si = 0; si < steps; si++) {
-            const float s0 = sg.empty() ? (float)shf(1.0 - (double)si / steps) : sg[si],
-                        s1 = sg.empty() ? (si + 1 < steps ? (float)shf(1.0 - (double)(si + 1) / steps) : 0.0f) : sg[si + 1];
-            sigma = s0;
-            for (int k = 0; k < Dm / 2; k++) {
-                const float e = expf(-logf(10000.0f) * k / (Dm / 2)), a = s0 * e;
-                embraw[k] = cosf(a); embraw[Dm / 2 + k] = sinf(a);
-            }
-            auto a = std::chrono::steady_clock::now();
-            putPatches();
-            setMod();
-            gstep.run(&times);
-            auto y = readH(Yout, (size_t)N * 64);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            for (int n = 0; n < N; n++) for (int Cc = 0; Cc < 16; Cc++) for (int pp = 0; pp < 4; pp++)
-                patches[(size_t)n * 68 + Cc * 4 + pp] += (s1 - s0) * y[(size_t)n * 64 + pp * 16 + Cc];
-            printf("draw step %d: sigma %.3f -> %.3f, %.1f ms\n", si, s0, s1, ms);
+        if (sg.size() < 2) {   // no schedule from the app: shift 3 over DRAW steps
+            sg.clear();
+            for (int si = 0; si < steps; si++) sg.push_back((float)shf(1.0 - (double)si / steps));
+            sg.push_back(0.0f);
         }
+        // the 64 drawn features of each patch (the other 4 are its place), the noise scaled to the first level
+        std::vector<float> x((size_t)N * 64);
+        for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) x[(size_t)n * 64 + k] = patches[(size_t)n * 68 + k] * sg[0];
+        double total = 0;
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+                sigma = s0;
+                for (int k = 0; k < Dm / 2; k++) {
+                    const float e = expf(-logf(10000.0f) * k / (Dm / 2)), a = s0 * e;
+                    embraw[k] = cosf(a); embraw[Dm / 2 + k] = sinf(a);
+                }
+                for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
+                putPatches();
+                setMod();
+                gstep.run(&times);
+                auto y = readH(Yout, (size_t)N * 64);
+                for (int n = 0; n < N; n++) for (int Cc = 0; Cc < 16; Cc++) for (int pp = 0; pp < 4; pp++)
+                    v[(size_t)n * 64 + Cc * 4 + pp] = y[(size_t)n * 64 + pp * 16 + Cc];
+                return true;
+            }, nullptr, nullptr, &total))
+            return 1;
+        for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
         wrf(Rd + "/draw.f32", patches.data(), patches.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
     } else {
@@ -215,6 +229,7 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
         auto y = readH(Yout, (size_t)N * 64);
         auto ref = rdf(Rd + "/out.f32");
         printf("  final output: error %.5f\n", relerr(y.data(), ref.data(), y.size()));
+        if (const char *d = getenv("DUMPOUT")) wrf(d, y.data(), y.size());   // the first step's output, for the LoRA checks
         for (int l = 0; l < loops; l++) {
             auto a = std::chrono::steady_clock::now();
             gstep.run(&times);

@@ -5,6 +5,7 @@
 //   env: DRAW=1 (whole picture from noise.f32 along sigmas.f32; ref.f32 = picture rows to edit, kept every step)
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 
 namespace klein {
 static const int ND = 5, NS = 20, Dm = 3072, HEADS = 24, F = 9216, CTXD = 7680;
@@ -147,19 +148,19 @@ static int run(const std::string &Rd, int loops) {
         }
         x.insert(x.end(), ref.begin(), ref.end());
         const size_t Ld = Ni - Lr;   // rows being drawn
+        if (sg[0] != 1.0f) for (size_t k = 0; k < Ld * 128; k++) x[k] *= sg[0];   // the noise, not the picture to edit
         double total = 0;
-        for (size_t si = 0; si + 1 < sg.size(); si++) {
-            sigma = sg[si];
-            auto a = std::chrono::steady_clock::now();
-            putH(Ximg, x.data(), x.size());
-            setMod();
-            runStep(gstep, &times);
-            auto y = readH(Yout, (size_t)Ni * 128);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            for (size_t k = 0; k < Ld * 128; k++) x[k] += (sg[si + 1] - sg[si]) * y[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", si, sg[si], sg[si + 1], ms);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+                sigma = s;
+                putH(Ximg, x.data(), x.size());
+                setMod();
+                runStep(gstep, &times);
+                auto y = readH(Yout, (size_t)Ni * 128);
+                std::fill(v.begin(), v.end(), 0.0f);   // the picture to edit does not move
+                std::copy(y.begin(), y.begin() + Ld * 128, v.begin());
+                return true;
+            }, nullptr, [&](std::vector<float> &x) { std::copy(ref.begin(), ref.end(), x.begin() + Ld * 128); }, &total))
+            return 1;
         wrf(Rd + "/draw.f32", x.data(), Ld * 128);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);

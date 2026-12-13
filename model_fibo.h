@@ -229,24 +229,23 @@ static int run(const std::string &R, int loops) {
     auto x = rdf(R + "/noise.f32"), sg = rdf(R + "/sigmas.f32");
     sg.push_back(0.0f);
     if (getenv("DRAW")) {
+        if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        for (size_t i = 0; i + 1 < sg.size(); i++) {
-            clFinish(q); auto a = std::chrono::steady_clock::now();
-            auto v = step(x, sg[i]);
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-            total += ms;
-            for (size_t k = 0; k < x.size(); k++) x[k] += (sg[i + 1] - sg[i]) * v[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", i, sg[i], sg[i + 1], ms); fflush(stdout);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); },
+                       nullptr, nullptr, &total))
+            return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, x.size(), f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());
         return 0;
     }
+    const std::vector<float> o = step(x, sg[0]);
     if (FILE *vf = fopen((R + "/out.f32").c_str(), "rb")) {
         fclose(vf);
-        printf("  first step     error %.5f\n", relerr(step(x, sg[0]), rdf(R + "/out.f32")));
-    } else step(x, sg[0]);
+        printf("  first step     error %.5f\n", relerr(o, rdf(R + "/out.f32")));
+    }
+    if (const char *d = getenv("DUMPOUT"))   // the first step's direction, for the LoRA checks
+        if (FILE *f = fopen(d, "wb")) { fwrite(o.data(), 4, o.size(), f); fclose(f); }
     tsum.clear();
     for (int l = 0; l < loops; l++) {
         clFinish(q); auto a = std::chrono::steady_clock::now();

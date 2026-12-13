@@ -6,6 +6,7 @@
 // extra rows stay zero and are masked); so are the prompt's.   env: DRAW=1 (whole video latent), SIGLIST, EULER, SEED
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 #include <random>
 
 namespace wan {
@@ -189,31 +190,18 @@ static int run(const std::string &Rd, int loops) {
             std::string t; for (char c : std::string(getenv("SIGLIST")) + ",") { if (c == ',') { if (!t.empty()) sg.push_back(std::stof(t)); t.clear(); } else t += c; }
             sg.push_back(0.0f);
         }
-        const bool euler = getenv("EULER") != nullptr;
-        std::mt19937 rng(getenv("SEED") ? atoi(getenv("SEED")) : 42);
-        std::normal_distribution<float> nd(0.0f, 1.0f);
+        if (getenv("EULER") && !getenv("SAMPLER")) setenv("SAMPLER", "euler", 1);   // the old switch
         std::copy(first.begin(), first.end(), x.begin());
+        if (sg[0] != 1.0f) for (size_t k = first.size(); k < x.size(); k++) x[k] *= sg[0];   // the noise, not frame 0
         double total = 0;
-        for (size_t si = 0; si + 1 < sg.size(); si++) {
-            sigma = sg[si];
-            auto a = std::chrono::steady_clock::now();
-            fillPatches(x);
-            modsFor(sigma, mAll, mHead);
-            runStep(gstep, &times);
-            auto v = readH(Yout, (size_t)N * 192);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            if (euler) for (size_t k = 0; k < x.size(); k++) x[k] += (sg[si + 1] - sg[si]) * v[k];
-            else {
-                const float s0 = sg[si], s1 = sg[si + 1];
-                for (size_t k = 0; k < x.size(); k++) {
-                    const float x0 = x[k] - s0 * v[k];                   // the predicted clean video
-                    x[k] = s1 > 0 ? (1 - s1) * x0 + s1 * nd(rng) : x0;
-                }
-            }
-            std::copy(first.begin(), first.end(), x.begin());     // frame 0 stays the picture
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", si, sg[si], sg[si + 1], ms);
-        }
+        if (!drawSteps(x, sg, samp::LCM, [&](const std::vector<float> &x, float s) {
+                sigma = s;
+                fillPatches(x);
+                modsFor(sigma, mAll, mHead);
+                runStep(gstep, &times);
+                return readH(Yout, (size_t)N * 192);
+            }, nullptr, [&](std::vector<float> &x) { std::copy(first.begin(), first.end(), x.begin()); }, &total))   // frame 0 stays the picture
+            return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);

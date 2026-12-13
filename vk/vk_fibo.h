@@ -9,6 +9,7 @@
 //   env: DRAW=1 (whole edit from noise.f32 along sigmas.f32 into draw.f32; ref.f32 = the picture to edit)
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 
 namespace fibo {
 static const int NB = 46, Dm = 3584, HEADS = 28, F = 9728, CAP = 7680, NBUN = 6, MAXG = 512, VIN = 256;
@@ -269,7 +270,7 @@ static int run(const std::string &Rd, int loops) {
     std::vector<float> xin((size_t)2 * Ni * VIN, 0.0f);
     for (int r = 0; r < Ni; r++) std::copy(refv.begin() + (size_t)r * 128, refv.begin() + (size_t)(r + 1) * 128, xin.begin() + (size_t)(Ni + r) * VIN);
     std::vector<std::pair<std::string, double>> times;
-    auto step = [&](float s) {
+    auto step = [&](float s, const std::vector<float> &x) {
         modsFor(s);
         for (int r = 0; r < Ni; r++) std::copy(x.begin() + (size_t)r * 128, x.begin() + (size_t)(r + 1) * 128, xin.begin() + (size_t)r * VIN);
         putH(Xin, xin.data(), xin.size());
@@ -278,20 +279,15 @@ static int run(const std::string &Rd, int loops) {
         return readH(Yout, (size_t)Ni * 128);
     };
     if (getenv("DRAW")) {
+        if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        for (size_t i = 0; i + 1 < sg.size(); i++) {
-            auto a = std::chrono::steady_clock::now();
-            auto v = step(sg[i]);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            for (size_t k = 0; k < x.size(); k++) x[k] += (sg[i + 1] - sg[i]) * v[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", i, sg[i], sg[i + 1], ms);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total))
+            return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);
     } else {
-        auto v = step(sg[0]);
+        auto v = step(sg[0], x);
         if (fexists(Rd + "/out.f32")) {
             auto ref = rdf(Rd + "/out.f32");
             printf("  first step     error %.5f\n", relerr(v.data(), ref.data(), v.size()));
@@ -299,7 +295,7 @@ static int run(const std::string &Rd, int loops) {
         if (getenv("VELOUT")) wrf(Rd + "/vel_vk.f32", v.data(), v.size());
         for (int l = 0; l < loops; l++) {
             auto a = std::chrono::steady_clock::now();
-            step(sg[0]);
+            step(sg[0], x);
             printf("step %d: %.1f ms%s\n", l, secsSince(a) * 1000, stream ? (" (reading " + std::to_string((int)(tFill * 1000)) + " ms so far, " + std::to_string(vk::Graph::stalls) + " waits)").c_str() : "");
         }
     }

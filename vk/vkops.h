@@ -24,6 +24,8 @@
 #include "gen/rotq_sg.spv.h"
 #include "gen/rowstats_sg.spv.h"
 #include "gen/rowrms16.spv.h"
+#include "gen/loranorm.spv.h"
+#include "gen/loraend.spv.h"
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
@@ -368,10 +370,16 @@ struct PCv { uint32_t M, K, act, hasAdd; };
 struct PCl { uint32_t N, D; float eps; };
 struct PCc { uint32_t N, M, K, ldx, ldw, ldy, bsx, bsw, bsy; };
 
+// what the last rounding was made from, for a LoRA on the layer that multiplies it (loraA): kind 1 the normed stream
+// (rotLn: res, sh, sc, eps, rms), 2 an fp16 activation (rotX: in, row stride ld); K inputs, n rows
+struct LoraIn { int kind; Ref in, res, sh, sc; int ld, K, n; float eps; bool rms; };
+static LoraIn loraIn{};
+
 // rounding for the next 8-bit multiply, n rows of Kd inputs into Xq / Sx:
 //   rotLn: from the fp32 stream with a layer norm (rms: RMS norm) and the modulation x (1 + sc) + sh
 //   rotX:  from an fp16 activation (row stride ld)
 static void rotLn(const std::string &wn, Ref res, Ref sh, Ref sc, int Kd, int n, float eps = 1e-6f, bool rms = false) {
+    loraIn = LoraIn{1, {}, res, sh, sc, Kd, Kd, n, eps, rms};
     auto c = CENR.find(wn);
     const bool cen = c != CENR.end();
     PCr pc{(uint32_t)n, (uint32_t)Kd, 0, 0, (uint32_t)pad64(n), (uint32_t)q8(wn).GS, eps};
@@ -386,6 +394,7 @@ static void rotLn(const std::string &wn, Ref res, Ref sh, Ref sc, int Kd, int n,
     G->add(KERN(rotq, 8, sizeof(PCr), {1, cen ? 1u : 0u}), {res, R(dummy), sh, sc, cen ? c->second.first : R(dummy), R(Xq), R(Sx), R(Stats)}, pc, n, Kd / 256, 1, "lnq");
 }
 static void rotX(const std::string &wn, Ref in, int ld, int Kd, int n) {
+    loraIn = LoraIn{2, in, {}, {}, {}, ld, Kd, n, 1e-6f, false};
     auto c = CENR.find(wn);
     const bool cen = c != CENR.end();
     PCr pc{(uint32_t)n, (uint32_t)Kd, (uint32_t)ld, 0, (uint32_t)pad64(n), (uint32_t)q8(wn).GS, 1e-6f};
@@ -399,7 +408,7 @@ static void rotX(const std::string &wn, Ref in, int ld, int Kd, int n) {
 // the 8-bit multiply of the rounded rows (n of them) by layer wn (plus its bias "<wn>.b" when the file has one);
 // epi as epi.glsl (4: SwiGLU, 5: MOSS's pair, M/2 fp16 outputs; 6: tanh GELU),
 // into Y (fp16, row stride ldy) or res (fp32, row stride ldy); ldy 0: the layer's own output width
-static void mulq(int epi, const char *tag, const std::string &wn, Ref Y, Ref res, Ref gate, int n, int ldy = 0) {
+static void mulqRaw(int epi, const char *tag, const std::string &wn, Ref Y, Ref res, Ref gate, int n, int ldy = 0) {
     Q8 &q = q8(wn);
     auto c = CENR.find(wn);
     // the ending's added vector: Anima's centring offset W.mu, or the layer's own bias "<wn>.b"
@@ -435,6 +444,144 @@ static void mulh(int epi, const char *tag, int wt, Ref X, Ref W, Ref Y, Ref res,
     PCh pc{(uint32_t)n, (uint32_t)m, (uint32_t)k, (uint32_t)ldx, (uint32_t)ldw, (uint32_t)ldy, (uint32_t)bsx, (uint32_t)bsw, (uint32_t)bsy, 0};
     G->add(KERN(gemm_h, 6, sizeof(PCh), {64, 64, BK, 4, 4, (uint32_t)wt, (uint32_t)epi, 256}), {X, W, Y, res, R(dummy), R(dummy)}, pc,
            (m + 63) / 64, (n + 63) / 64, batch, tag);
+}
+// ---- LoRA (LORA=<file>, written by the app): a listed 8-bit table W works as W + B A. x A^T goes into loraT (rank
+// wide) from the rounding's own input (loraIn), then loraT B^T is added: straight onto the stream for the endings that
+// add (2, 3), else into loraL and joined with the table's own output (loraS) by loraend, which applies the ending.
+// The file: "ULORA01\n", int32 count, then per entry int32 name length, name (the engine's table, "b3.qkv"), int32
+// first row, rank, rows, inputs, float down[rank][inputs], float up[rows][rank]. Entries on the same table become one
+// table of their ranks side by side, padded to 8; rows no entry reaches stay zero.
+struct LoraTab { Buf A, B; int r, M, K; };   // A: r x K, B: M x r (fp16, row by row)
+static std::map<std::string, LoraTab> LT;
+static Buf loraS, loraT, loraL, loraX, loraOnes;
+static std::vector<Buf> loraOld;   // outgrown work buffers: a recorded step may still use them
+static void loraLoad(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    char magic[8];
+    if (fread(magic, 1, 8, f) != 8) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+    if (memcmp(magic, "ULORA01\n", 8)) { fprintf(stderr, "%s is not a LoRA file for this engine\n", path); exit(1); }
+    int n;
+    if (fread(&n, 1, 4, f) != 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+    struct E { int row, rank, rows, k; std::vector<float> down, up; };
+    std::map<std::string, std::vector<E>> byName;
+    for (int i = 0; i < n; i++) {
+        int nl;
+        if (fread(&nl, 1, 4, f) != 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        if (nl < 1 || nl > 256) { fprintf(stderr, "LoRA file %s: bad entry %d\n", path, i); exit(1); }
+        std::string nm(nl, '\0');
+        if (fread(&nm[0], 1, nl, f) != (size_t)nl) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        int h[4];
+        if (fread(h, 1, 16, f) != 16) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        E e{h[0], h[1], h[2], h[3], {}, {}};
+        if (e.rank < 1 || e.rank > 4096 || e.rows < 1 || e.k < 1) { fprintf(stderr, "LoRA file %s: bad sizes in %s\n", path, nm.c_str()); exit(1); }
+        e.down.resize((size_t)e.rank * e.k);
+        if (fread(e.down.data(), 1, e.down.size() * 4, f) != e.down.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        e.up.resize((size_t)e.rows * e.rank);
+        if (fread(e.up.data(), 1, e.up.size() * 4, f) != e.up.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        byName[nm].push_back(std::move(e));
+    }
+    fclose(f);
+    double bytes = 0; int maxR = 0;
+    for (auto &kv : byName) {
+        const std::string &nm = kv.first;
+        if (!has(nm)) { fprintf(stderr, "LoRA: this model has no table %s\n", nm.c_str()); exit(1); }
+        const int M = ft(nm).M, K = ft(nm).K;
+        int rs = 0;
+        for (auto &e : kv.second) {
+            if (e.k != K || e.row < 0 || e.row + e.rows > M) {
+                fprintf(stderr, "LoRA: %s rows %d-%d with %d inputs do not fit the table (%d x %d)\n", nm.c_str(), e.row,
+                        e.row + e.rows, e.k, M, K);
+                exit(1);
+            }
+            rs += e.rank;
+        }
+        const int r = (rs + 7) / 8 * 8;
+        std::vector<h16> A((size_t)r * K), B((size_t)M * r);
+        int r0 = 0;
+        for (auto &e : kv.second) {
+            for (size_t j = 0; j < e.down.size(); j++) A[(size_t)r0 * K + j] = (h16)e.down[j];
+            for (int o = 0; o < e.rows; o++) for (int j = 0; j < e.rank; j++)
+                B[(size_t)(e.row + o) * r + r0 + j] = (h16)e.up[(size_t)o * e.rank + j];
+            r0 += e.rank;
+        }
+        LT[nm] = LoraTab{up(A.data(), A.size() * 2), up(B.data(), B.size() * 2), r, M, K};
+        maxR = std::max(maxR, r);
+        bytes += 2.0 * (A.size() + B.size());
+    }
+    printf("LoRA: %zu tables, rank up to %d, %.0f MB\n", LT.size(), maxR, bytes / 1e6);
+}
+// table wn's LoRA, if the LoRA file has one (the file is read on the first call)
+static LoraTab *loraFor(const std::string &wn) {
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        const char *f = getenv("LORA");
+        if (f && *f) loraLoad(f);
+    }
+    if (LT.empty()) return nullptr;
+    auto it = LT.find(wn);
+    return it == LT.end() ? nullptr : &it->second;
+}
+static void loraGrow(Buf &b, size_t bytes) {   // b made at least bytes long
+    if (b.size >= bytes) return;
+    if (b.b) loraOld.push_back(b);
+    b = vk::buf(bytes);
+}
+// x A^T into loraT for the n rows the last rounding took (the normed stream written out first for that one)
+static void loraA(LoraTab &t, const std::string &wn, int n) {
+    if (!loraIn.kind || loraIn.K != t.K || loraIn.n != n) {
+        fprintf(stderr, "LoRA: %s has no plain input to take (%d inputs, %d rows)\n", wn.c_str(), loraIn.K, loraIn.n);
+        exit(1);
+    }
+    Ref X = loraIn.in; int ld = loraIn.ld;
+    if (loraIn.kind == 1) {
+        loraGrow(loraX, (size_t)pad64(n) * 2 * loraIn.K);
+        struct { uint32_t N, D; float eps; uint32_t rms; } pc{(uint32_t)n, (uint32_t)t.K, loraIn.eps, loraIn.rms};
+        G->add(KERN(loranorm, 4, 16, {}), {loraIn.res, loraIn.sh, loraIn.sc, R(loraX)}, pc, n, 1, 1, "lora norm");
+        X = R(loraX); ld = t.K;
+    }
+    loraGrow(loraT, (size_t)pad64(n) * 2 * t.r);
+    mulh(0, "lora a", 0, X, R(t.A), R(loraT), R(dummy), n, t.r, t.K, ld, t.K, t.r, 0, 0, 0, 1);
+}
+// loraT B^T: added onto res (times gate, or 1) for the endings that add (2, 3), else into loraL (n x M fp16)
+static void loraB(LoraTab &t, int epi, Ref res, Ref gate, int n, int M, int ld) {
+    if (epi != 2 && epi != 3) {
+        loraGrow(loraL, (size_t)pad64(n) * M * 2);
+        mulh(0, "lora b", 0, R(loraT), R(t.B), R(loraL), R(dummy), n, M, t.r, t.r, t.r, M, 0, 0, 0, 1);
+        return;
+    }
+    if (epi == 3 && loraOnes.size < (size_t)M * 4) {
+        if (loraOnes.b) loraOld.push_back(loraOnes);
+        loraOnes = vk::buf((size_t)M * 4);
+        for (int i = 0; i < M; i++) ((float *)loraOnes.map)[i] = 1.0f;
+    }
+    const uint32_t BK = t.r % 16 ? 8 : 16;
+    PCh pc{(uint32_t)n, (uint32_t)M, (uint32_t)t.r, (uint32_t)t.r, (uint32_t)t.r, (uint32_t)ld, 0, 0, 0, 0};
+    G->add(KERN(gemm_h, 6, sizeof(PCh), {64, 64, BK, 4, 4, 0, 2, 256}), {R(loraT), R(t.B), R(dummy), res, epi == 2 ? gate : R(loraOnes), R(dummy)},
+           pc, (M + 63) / 64, (n + 63) / 64, 1, "lora b");
+}
+// Z (row stride ldz) = the ending (mode: epi) applied to S + L, rows of C channels
+static void loraEnd(Ref S, Ref L, Ref Z, int n, int C, int ldz, int mode) {
+    struct { uint32_t N, C, ldz, mode; } pc{(uint32_t)n, (uint32_t)C, (uint32_t)ldz, (uint32_t)mode};
+    const int zc = mode == 4 || mode == 5 ? C / 2 : C;
+    G->add(KERN(loraend, 3, 16, {}), {S, L, Z}, pc, (zc + 63) / 64, n, 1, "lora end");
+}
+// the 8-bit multiply with the table's LoRA, if it has one (mulqRaw: the multiply alone)
+static void mulq(int epi, const char *tag, const std::string &wn, Ref Y, Ref res, Ref gate, int n, int ldy = 0) {
+    LoraTab *L = loraFor(wn);
+    if (!L) { mulqRaw(epi, tag, wn, Y, res, gate, n, ldy); return; }
+    const int M = q8(wn).M;
+    loraA(*L, wn, n);
+    if (epi == 2 || epi == 3) {
+        mulqRaw(epi, tag, wn, Y, res, gate, n, ldy);
+        loraB(*L, epi, res, gate, n, M, ldy ? ldy : M);
+        return;
+    }
+    loraGrow(loraS, (size_t)pad64(n) * M * 2);
+    mulqRaw(0, tag, wn, R(loraS), R(dummy), R(dummy), n, M);
+    loraB(*L, 0, R(dummy), R(dummy), n, M, M);   // into loraL
+    loraEnd(R(loraS), R(loraL), Y, n, M, ldy ? ldy : epi == 4 || epi == 5 ? M / 2 : M, epi);
 }
 // attention's fp16 multiplies (fp16 out): on the matrix hardware when there is one (sizes multiples of 64 / 128), else gemm_h
 static void mula(const char *tag, int bt, Ref X, Ref W, Ref Y, int n, int m, int k, int ldx, int ldw, int ldy, int bsx, int bsw, int bsy, int batch) {

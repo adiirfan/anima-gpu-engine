@@ -4,7 +4,9 @@
 // the list (Anima, Klein, Wan, Qwen-Image, MOSS, Fibo): they differ in sizes and wiring, and all use 128-wide heads.
 #pragma once
 #include "rt.h"
+#include <numeric>
 #include <set>
+#include "drawsamp.h"
 
 namespace ops {
 
@@ -18,6 +20,7 @@ static bool GELUP = false;
 static cl_mem geluScr = nullptr; static int geluW = 0, geluH = 0;
 static cl_kernel kGelu8;
 static cl_kernel kG[4], kLn, kGemv, kPrepSelf, kPrepKV, kPq, kPqc, kKVdown, kPVsm, kFlash, kSgate, kGrp, kBiasGelu;
+static cl_kernel kLnx, kLoraEnd;   // LoRA (below): the norm written out for an 8-bit table, the end of its share
 static int KVREP = 1;        // query heads per key / value head (set before init; Krea 4)
 static float LNEPS = 1e-6f;  // the norm before 8-bit layers (Krea 1e-5)
 static std::map<std::string, cl_kernel> kSoftBy;   // softmax kernels per (lanes, rows, texels per lane)
@@ -170,6 +173,7 @@ static void init(int heads, int width, int maxTokens, int maxK) {
     kLn = kern(pb, "lnmod2"); kGemv = kern(pb, "gemv"); kRmsAdd = kern(pb, "rmsadd"); kPq = kern(pb, "prepq"); kRowRms = kern(pb, "rowrms");
     kPrepSelf = kern(build(KSRC, "-DDO_Q=0 -DDO_K=1 -DDO_V=1 -DROPE=1" + qkf + (KVREP > 1 ? " -DKVR=" + std::to_string(KVREP) : "")), "attnprep");
     kSgate = kern(pb, "sgate"); kGrp = kern(pb, "grpattn"); kBiasGelu = kern(pb, "biasgelu"); kGelu8 = kern(pb, "gelu8"); kSwiglu16 = kern(pb, "swiglu16");
+    kLnx = kern(pb, "lnmodx"); kLoraEnd = kern(pb, "loraend");
     if (QKF) { rqB = buf((size_t)maxTokens * 4); rkB = buf((size_t)maxTokens * 4); }
     {
         cl_program pc = build(KSRC, "-DDO_Q=0 -DDO_K=1 -DDO_V=1 -DROPE=0 -DMAXT=2" + qkf);
@@ -384,32 +388,175 @@ static void a16(int epi, const char *tag, const std::string &wn, int N, int M, i
     arg(kSwiglu16, 0, tmp); arg(kSwiglu16, 1, n1); arg(kSwiglu16, 2, out);
     run(kSwiglu16, "swiglu16", n1 - n0, M / 16, 1, 16, 4, n0, 0);
 }
+// ---- LoRA (LORA=<file>, written by the app): a listed table W works as W + B A. Two small multiplies run next to
+// the table's own: x A^T into loraT (rank wide), then loraT B^T added onto the table's output (loraB).
+// The file: "ULORA01\n", int32 count, then per entry int32 name length, name (the engine's table, "b3.qkv"), int32
+// first row, rank, rows, inputs, float down[rank][inputs], float up[rows][rank]. Entries on the same table become one
+// table of their ranks side by side, padded to what the multiply kernels take; rows no entry reaches stay zero.
+struct LoraTab { cl_mem A, B; int r, M, K; };   // A: r x K, B: M x r (fp16, in the layout the multiply reads)
+static std::map<std::string, LoraTab> LT;
+static cl_mem loraS = nullptr; static int loraSH = 0;   // the table's own output, before its activation (epi 0 / 1 / 4)
+static cl_mem loraT = nullptr, loraL = nullptr; static int loraTH = 0, loraLH = 0;   // x A^T, and loraT B^T
+static cl_mem loraOnes = nullptr; static int loraOnesM = 0;   // a gate of ones (epi 3)
+static cl_mem loraX = nullptr; static int loraXH = 0;   // the normed input of an 8-bit table (its rounding pass keeps none)
+static void loraImg(cl_mem &m, int &h, int rows) {   // the work image m (MAXN tokens x h texels) made rows tall
+    if (h >= rows) return;
+    if (m) { clReleaseMemObject(m); MEMB -= (size_t)MAXN * h * 16; }
+    m = img(MAXN, rows); h = rows;
+}
+// a float table (rows x cols, row by row) as an fp16 image in the multiply's W layout
+static cl_mem packW(const std::vector<float> &w, int rows, int cols) {
+    std::vector<h16> p((size_t)rows * cols);
+    for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++)
+        p[((size_t)(c / 2) * (rows / 4) + r / 4) * 8 + (c % 2) * 4 + r % 4] = (h16)w[(size_t)r * cols + c];
+    return img(rows / 4, cols / 2, p.data());
+}
+static void loraLoad(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    char magic[8];
+    if (fread(magic, 1, 8, f) != 8) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+    if (memcmp(magic, "ULORA01\n", 8)) { fprintf(stderr, "%s is not a LoRA file for this engine\n", path); exit(1); }
+    int n;
+    if (fread(&n, 1, 4, f) != 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+    struct E { int row, rank, rows, k; std::vector<float> down, up; };
+    std::map<std::string, std::vector<E>> byName;
+    for (int i = 0; i < n; i++) {
+        int nl;
+        if (fread(&nl, 1, 4, f) != 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        if (nl < 1 || nl > 256) { fprintf(stderr, "LoRA file %s: bad entry %d\n", path, i); exit(1); }
+        std::string nm(nl, '\0');
+        if (fread(&nm[0], 1, nl, f) != (size_t)nl) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        int h[4];
+        if (fread(h, 1, 16, f) != 16) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        E e{h[0], h[1], h[2], h[3], {}, {}};
+        if (e.rank < 1 || e.rank > 4096 || e.rows < 1 || e.k < 1) { fprintf(stderr, "LoRA file %s: bad sizes in %s\n", path, nm.c_str()); exit(1); }
+        e.down.resize((size_t)e.rank * e.k);
+        if (fread(e.down.data(), 1, e.down.size() * 4, f) != e.down.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        e.up.resize((size_t)e.rows * e.rank);
+        if (fread(e.up.data(), 1, e.up.size() * 4, f) != e.up.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        if (streamName) nm = streamName(nm);   // the file's own names for its blocks (rt.h loadGGUF)
+        byName[nm].push_back(std::move(e));
+    }
+    fclose(f);
+    // the rank is the "lora a" multiply's output count and an image of r / 8 texels: whole work groups and texels
+    const int u = LOCALGEMM ? GG : TM, pad = u ? std::lcm(8, 4 * u) : 0;
+    size_t bytes = 0; int maxR = 0;
+    for (auto &kv : byName) {
+        const std::string &nm = kv.first;
+        auto wi = W.find(nm); auto si = SW.find(nm);
+        if (wi == W.end() && si == SW.end()) { fprintf(stderr, "LoRA: this model has no table %s\n", nm.c_str()); exit(1); }
+        const int M = wi != W.end() ? wi->second.M : si->second.M, K = wi != W.end() ? wi->second.K : si->second.K;
+        int rs = 0;
+        for (auto &e : kv.second) {
+            if (e.k != K || e.row < 0 || e.row + e.rows > M) {
+                fprintf(stderr, "LoRA: %s rows %d-%d with %d inputs do not fit the table (%d x %d)\n", nm.c_str(), e.row,
+                        e.row + e.rows, e.k, M, K);
+                exit(1);
+            }
+            rs += e.rank;
+        }
+        const int r = (rs + pad - 1) / pad * pad;
+        std::vector<float> A((size_t)r * K), B((size_t)M * r);
+        int r0 = 0;
+        for (auto &e : kv.second) {
+            std::copy(e.down.begin(), e.down.end(), A.begin() + (size_t)r0 * K);
+            for (int o = 0; o < e.rows; o++) for (int j = 0; j < e.rank; j++)
+                B[(size_t)(e.row + o) * r + r0 + j] = e.up[(size_t)o * e.rank + j];
+            r0 += e.rank;
+        }
+        LT[nm] = LoraTab{packW(A, r, K), packW(B, M, r), r, M, K};
+        maxR = std::max(maxR, r);
+        bytes += 2 * (A.size() + B.size());
+    }
+    loraImg(loraT, loraTH, maxR / 8);
+    printf("LoRA: %zu tables, rank up to %d, %.0f MB\n", LT.size(), maxR, bytes / 1e6);
+}
+// table wn's LoRA, if the LoRA file has one (the file is read on the first call)
+static const LoraTab *loraFor(const std::string &wn) {
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        const char *f = getenv("LORA");
+        if (f && *f) loraLoad(f);
+    }
+    if (LT.empty()) return nullptr;
+    auto it = LT.find(wn);
+    return it == LT.end() ? nullptr : &it->second;
+}
+// the LoRA's share of a layer's output, once loraT holds x A^T: epi 2 / 3 add it onto the residual stream (times the
+// gate, or 1); epi 0 / 1 / 4 add it to the table's own output in loraS and apply the activation into out
+static void loraB(const LoraTab &t, int epi, const std::string &wn, int N, int M, cl_mem out, cl_mem gate, int n0, int n1) {
+    if (t.M < M) { fprintf(stderr, "LoRA: %s gives %d outputs, its LoRA %d\n", wn.c_str(), M, t.M); exit(1); }
+    if (epi == 2 || epi == 3) {
+        if (epi == 3 && loraOnesM < M) {
+            if (loraOnes) { clReleaseMemObject(loraOnes); MEMB -= (size_t)loraOnesM * 4; }
+            std::vector<float> one(M, 1.0f);
+            loraOnes = buf((size_t)M * 4, one.data()); loraOnesM = M;
+        }
+        gemm(2, "lora b", loraT, t.B, n1, M, t.r, out, epi == 2 ? gate : loraOnes, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+        return;
+    }
+    loraImg(loraL, loraLH, M / 8);
+    gemm(0, "lora b", loraT, t.B, n1, M, t.r, loraL, nullptr, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+    // 1 GELU (erf), 6 GELU (tanh: 8-bit GELUT models), 4 SwiGLU, 5 MOSS's paired activation
+    const int mode = epi == 4 ? (SITU ? 5 : 4) : epi == 1 ? (isq8(wn) && !A16 && GELUT ? 6 : 1) : 0;
+    const int C8 = M >> ((mode & 6) == 4 ? 4 : 3);
+    arg(kLoraEnd, 0, loraL); arg(kLoraEnd, 1, loraS); arg(kLoraEnd, 2, n0); arg(kLoraEnd, 3, n1); arg(kLoraEnd, 4, mode);
+    arg(kLoraEnd, 5, C8); arg(kLoraEnd, 6, out);
+    run(kLoraEnd, "lora end", n1 - n0, C8, 1, 16, 4);
+}
 // out = X W^T (epi 0 plain, 1 gelu, 2 res += r*gate, 3 res = r); 8-bit when the layer has 8-bit weights
 // tokens [n0, n1) of N (default all); epi 4 = SwiGLU (8-bit layers only so far)
 static void linear(int epi, const char *tag, cl_mem X, const std::string &wn, int N, int M, int K, cl_mem out, cl_mem gate = nullptr,
                    int n0 = 0, int n1 = -1) {
     if (n1 < 0) n1 = N;
-    if (isq8(wn) && useA16(wn, epi)) {
-        rotq(wn, X, N, K, n0, n1);
-        a16(epi, tag, wn, N, M, K, out, gate, n0, n1);
-    } else if (isq8(wn)) { rotq(wn, X, N, K, n0, n1); gemmq(epi, tag, wn, N, M, K, out, gate, n0, n1); }
-    else {
-        if (epi == 4) { fprintf(stderr, "SwiGLU needs 8-bit weights (%s)\n", wn.c_str()); exit(1); }
-        gemm(epi, tag, X, w(wn), n1, M, K, out, gate, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+    const LoraTab *L = loraFor(wn);
+    int e = epi; cl_mem o = out;
+    if (L) {
+        if (L->K != K) { fprintf(stderr, "LoRA: a layer takes %d inputs, its LoRA %d\n", K, L->K); exit(1); }
+        gemm(0, "lora a", X, L->A, n1, L->r, K, loraT, nullptr, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+        if (epi != 2 && epi != 3) { loraImg(loraS, loraSH, M / 8); e = 0; o = loraS; }   // loraB applies the activation
     }
+    if (isq8(wn) && useA16(wn, e)) {
+        rotq(wn, X, N, K, n0, n1);
+        a16(e, tag, wn, N, M, K, o, gate, n0, n1);
+    } else if (isq8(wn)) { rotq(wn, X, N, K, n0, n1); gemmq(e, tag, wn, N, M, K, o, gate, n0, n1); }
+    else gemm(e, tag, X, w(wn), n1, M, K, o, gate, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+    if (L) loraB(*L, epi, wn, N, M, out, gate, n0, n1);
 }
 // out = (layernorm(res) * (1 + sc) + sh) W^T: the norm is folded into the rounding on the 8-bit path
 static void normLinear(int epi, const char *tag, cl_mem res, cl_mem sh, cl_mem sc, const std::string &wn, int N, int M, int K,
                        cl_mem out, cl_mem gate = nullptr, int n0 = 0, int n1 = -1) {
     if (n1 < 0) n1 = N;
-    if (isq8(wn) && useA16(wn, epi)) {
+    const LoraTab *L = loraFor(wn);
+    const bool split = L && epi != 2 && epi != 3;   // loraB applies the activation
+    const int e = split ? 0 : epi;
+    cl_mem o = out;
+    if (split) { loraImg(loraS, loraSH, M / 8); o = loraS; }
+    if (isq8(wn)) {
+        if (L) {
+            loraImg(loraX, loraXH, K / 8);
+            float eps = 1e-6f; int rms = RMSN && !LNNEXT;   // as lnmod (the old engine; Krea's own norm takes 1e-5)
+            arg(kLnx, 0, res); arg(kLnx, 1, sh); arg(kLnx, 2, sc); arg(kLnx, 3, loraX); arg(kLnx, 4, N); arg(kLnx, 5, K);
+            arg(kLnx, 6, eps); arg(kLnx, 7, rms);
+            run(kLnx, "lora norm", n1 - n0, 16, 1, 16, 16, n0, 0);
+            if (L->K != K) { fprintf(stderr, "LoRA: a layer takes %d inputs, its LoRA %d\n", K, L->K); exit(1); }
+            gemm(0, "lora a", loraX, L->A, n1, L->r, K, loraT, nullptr, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+        }
         lnq(wn, res, sh, sc, N, K, n0, n1);
-        a16(epi, tag, wn, N, M, K, out, gate, n0, n1);
-    } else if (isq8(wn)) { lnq(wn, res, sh, sc, N, K, n0, n1); gemmq(epi, tag, wn, N, M, K, out, gate, n0, n1); }
-    else {
+        if (useA16(wn, e)) a16(e, tag, wn, N, M, K, o, gate, n0, n1);
+        else gemmq(e, tag, wn, N, M, K, o, gate, n0, n1);
+    } else {
         if (epi == 4) { fprintf(stderr, "SwiGLU needs 8-bit weights (%s)\n", wn.c_str()); exit(1); }
-        lnmod(res, sh, sc, Xa, N, K, n0, n1); gemm(epi, tag, Xa, w(wn), n1, M, K, out, gate, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+        lnmod(res, sh, sc, Xa, N, K, n0, n1);
+        if (L) {
+            if (L->K != K) { fprintf(stderr, "LoRA: a layer takes %d inputs, its LoRA %d\n", K, L->K); exit(1); }
+            gemm(0, "lora a", Xa, L->A, n1, L->r, K, loraT, nullptr, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
+        }
+        gemm(e, tag, Xa, w(wn), n1, M, K, o, gate, 1, 0, 0, 0, 0, 0, 0, 0, n0, N);
     }
+    if (L) loraB(*L, epi, wn, N, M, out, gate, n0, n1);
 }
 static void gemv(const char *tag, cl_mem Wm, cl_mem x, cl_mem add, cl_mem y, int M, int K, int silu) {
     arg(kGemv, 0, Wm); arg(kGemv, 1, x);

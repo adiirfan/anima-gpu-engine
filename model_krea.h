@@ -155,6 +155,7 @@ static int run(const std::string &R, int loops) {
             out[(size_t)n * Dm + og * 4 + j] = raw[((size_t)og * N + n) * 4 + j];
         auto ref = rdf(R + "/" + file + ".f32"); ref.resize((size_t)Lv * Dm);
         printf("  after %-12s error %.5f\n", what, relerr(out, ref));
+        if (const char *d = getenv("DUMPB0")) if (!strcmp(file, "x_block0")) if (FILE *f = fopen(d, "wb")) { fwrite(out.data(), 4, out.size(), f); fclose(f); }
     };
     cl_mem Ximg = nullptr;
     auto setPicture = [&](const std::vector<float> &patches) {   // Ni x 64 -> rows of 128 (zero-padded) in an X image
@@ -206,6 +207,16 @@ static int run(const std::string &R, int loops) {
             if (STREAM) streamer.use(i, NB);
             cl_mem *m = &mod[(size_t)i * 6];
             normLinear(0, "qkvg", res, m[1], m[0], b + "qkvg", N, QKVG, Dm, QKV);
+            if (chk && i == 0) if (const char *d = getenv("DUMPQKV")) {   // block 0's q k v g (N x QKVG): LoRA checks
+                size_t wid = 0; CK(clGetImageInfo(QKV, CL_IMAGE_WIDTH, sizeof wid, &wid, 0));
+                std::vector<h16> y(wid * QKVG);
+                size_t org[3] = {0, 0, 0}, reg[3] = {wid, QKVG / 8, 1};
+                CK(clEnqueueReadImage(q, QKV, CL_TRUE, org, reg, 0, 0, y.data(), 0, 0, 0));
+                std::vector<float> f((size_t)N * QKVG);
+                for (int t = 0; t < QKVG / 8; t++) for (int n = 0; n < N; n++) for (int j = 0; j < 8; j++)
+                    f[(size_t)n * QKVG + t * 8 + j] = (float)y[((size_t)t * wid + n) * 8 + j];
+                if (FILE *fp = fopen(d, "wb")) { fwrite(f.data(), 4, f.size(), fp); fclose(fp); }
+            }
             attnPrep(QKV, N, 0, N, 0, Dm / 8, (Dm + KVD) / 8, w(b + "qn"), w(b + "kn"), bP, bQ);
             attnCore(N, O, Lv);
             sgate(O, QKV, (Dm + 2 * KVD) / 8, N, Dm, Og);
@@ -237,18 +248,11 @@ static int run(const std::string &R, int loops) {
         auto pidx = [&](int c, int y, int xx) { return ((size_t)(y / 2) * wp + xx / 2) * 64 + c * 4 + (y % 2) * 2 + xx % 2; };
         for (int c = 0; c < 16; c++) for (int y = 0; y < h; y++) for (int xx = 0; xx < wd; xx++)
             x[pidx(c, y, xx)] = nz[((size_t)c * h + y) * wd + xx];
+        if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        for (size_t si = 0; si + 1 < sg.size(); si++) {
-            sigma = sg[si];
-            setPicture(x);
-            clFinish(q); auto a = std::chrono::steady_clock::now();
-            step(false);
-            auto v = output();
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-            total += ms;
-            for (size_t k = 0; k < x.size(); k++) x[k] += (sg[si + 1] - sg[si]) * v[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", si, sg[si], sg[si + 1], ms); fflush(stdout);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) {
+                sigma = s; setPicture(x); clFinish(q); step(false); return output();
+            }, nullptr, nullptr, &total)) return 1;
         std::vector<float> lat((size_t)h * wd * 16);
         for (int c = 0; c < 16; c++) for (int y = 0; y < h; y++) for (int xx = 0; xx < wd; xx++)
             lat[((size_t)y * wd + xx) * 16 + c] = x[pidx(c, y, xx)];
@@ -261,7 +265,10 @@ static int run(const std::string &R, int loops) {
     sigma = sg[0];
     setPicture(rdf(R + "/img0.f32"));
     step(true);
-    printf("  final output: error %.5f\n", relerr(output(), rdf(R + "/out0p.f32")));
+    const auto o = output();
+    printf("  final output: error %.5f\n", relerr(o, rdf(R + "/out0p.f32")));
+    if (const char *d = getenv("DUMPOUT"))   // the first step's direction, for the LoRA checks
+        if (FILE *f = fopen(d, "wb")) { fwrite(o.data(), 4, o.size(), f); fclose(f); }
     tsum.clear();
     clFinish(q);
     for (int l = 0; l < loops; l++) {

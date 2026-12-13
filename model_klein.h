@@ -115,15 +115,25 @@ static int run(const std::string &R, int loops) {
         for (int j = 0; j < NS; j++) {
             const std::string b = (STREAM ? "b" + std::to_string(ND + j) : "s" + std::to_string(j)) + ".";
             if (STREAM) streamer.use(ND + j, ND + NS);
-            // one rounding of the normed stream feeds both 8-bit multiplies
-            lnq(b + "qkv", res, sSh, sSc, N, Dm);
-            gemmq(0, "qkv", b + "qkv", N, 3 * Dm, Dm, QKV, nullptr);
-            gemmq(4, "mlp_in", b + "mlp_in", N, 2 * F, Dm, Hh, nullptr);
+            // a LoRA on either table: each multiply takes its own way (the LoRA needs the normed input written out)
+            if (loraFor(b + "qkv") || loraFor(b + "mlp_in")) {
+                normLinear(0, "qkv", res, sSh, sSc, b + "qkv", N, 3 * Dm, Dm, QKV, nullptr);
+                normLinear(4, "mlp_in", res, sSh, sSc, b + "mlp_in", N, 2 * F, Dm, Hh, nullptr);
+            } else {   // one rounding of the normed stream feeds both 8-bit multiplies
+                lnq(b + "qkv", res, sSh, sSc, N, Dm);
+                gemmq(0, "qkv", b + "qkv", N, 3 * Dm, Dm, QKV, nullptr);
+                gemmq(4, "mlp_in", b + "mlp_in", N, 2 * F, Dm, Hh, nullptr);
+            }
             attnPrep(QKV, N, 0, N, 0, Dm / 8, 2 * Dm / 8, w(b + "qn"), w(b + "kn"), bP, bQ);
             attnCore(N, O, Lv);
             linear(2, "out_a", O, b + "out_a", N, Dm, Dm, res, sG);
             linear(2, "out_m", Hh, b + "out_m", N, Dm, F, res, sG);
             if (chk && j == 0) check("single 0", "x_single0");
+            else if (chk && getenv("KCHKALL")) {   // every single block, where the reference folder has x_single<j>.f32
+                const std::string f = "x_single" + std::to_string(j);
+                if (FILE *rf = fopen((R + "/" + f + ".f32").c_str(), "rb"))
+                    { fclose(rf); check(("single " + std::to_string(j)).c_str(), f.c_str()); }
+            }
         }
         lnmod(res, fSh, fSc, Xa, N, Dm, 0, Ni);
         gemm(0, "gemm final", Xa, w("final_linear"), Ni, 128, Dm, Yout, nullptr, 1, 0, 0, 0, 0, 0, 0, 0, 0, N);
@@ -144,21 +154,21 @@ static int run(const std::string &R, int loops) {
         x.insert(x.end(), ref.begin(), ref.end());
         const size_t Ld = Ni - Lr;   // rows being drawn
         double total = 0;
-        for (size_t si = 0; si + 1 < sg.size(); si++) {
-            sigma = sg[si];
-            std::copy(x.begin(), x.end(), ia.begin());
-            clReleaseMemObject(Ximg); Ximg = toX(ia, N, 128);
-            clFinish(q); auto a = std::chrono::steady_clock::now();
-            step(false);
-            std::vector<h16> y((size_t)N * 128);
-            size_t org[3] = {0, 0, 0}, reg[3] = {(size_t)N, 16, 1};
-            CK(clEnqueueReadImage(q, Yout, CL_TRUE, org, reg, 0, 0, y.data(), 0, 0, 0));
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-            total += ms;
-            for (int k8 = 0; k8 < 16; k8++) for (size_t n = 0; n < Ld; n++) for (int j = 0; j < 8; j++)
-                x[n * 128 + k8 * 8 + j] += (sg[si + 1] - sg[si]) * (float)y[((size_t)k8 * N + n) * 8 + j];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", si, sg[si], sg[si + 1], ms); fflush(stdout);
-        }
+        if (sg[0] != 1.0f) for (size_t k = 0; k < Ld * 128; k++) x[k] *= sg[0];   // the noise, not the picture to edit
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+                sigma = s;
+                std::copy(x.begin(), x.end(), ia.begin());
+                clReleaseMemObject(Ximg); Ximg = toX(ia, N, 128);
+                clFinish(q);
+                step(false);
+                std::vector<h16> y((size_t)N * 128);
+                size_t org[3] = {0, 0, 0}, reg[3] = {(size_t)N, 16, 1};
+                CK(clEnqueueReadImage(q, Yout, CL_TRUE, org, reg, 0, 0, y.data(), 0, 0, 0));
+                std::fill(v.begin(), v.end(), 0.0f);   // the picture to edit does not move
+                for (int k8 = 0; k8 < 16; k8++) for (size_t n = 0; n < Ld; n++) for (int j = 0; j < 8; j++)
+                    v[n * 128 + k8 * 8 + j] = (float)y[((size_t)k8 * N + n) * 8 + j];
+                return true;
+            }, nullptr, [&](std::vector<float> &x) { std::copy(ref.begin(), ref.end(), x.begin() + Ld * 128); }, &total)) return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, Ld * 128, f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());

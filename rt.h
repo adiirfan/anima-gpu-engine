@@ -274,6 +274,9 @@ static std::vector<float> qskScales(const char *sup, const char *sub, int M, int
     return v;
 }
 static std::map<std::string, SInfo> SW;
+// the file's name for a table the engine names otherwise (set by loadGGUF): the LoRA file names tables the way the
+// engine does, and the streamed models renamed theirs
+static std::function<std::string(const std::string &)> streamName;
 static bool STREAM = false;
 // STREAM_PK=1 (fp16 models on chips without a fast 8-bit dot product): a block's six big fp16 tables stream too, the
 // same ones an 8-bit model streams; the small ones used outside the block loop (prompt keys, modulation) stay loaded
@@ -338,7 +341,7 @@ static std::string loadGGUF(const std::string &path, const std::function<bool(co
     if (STREAM && model == "klein")
         for (auto &t : tis) if (t.name[0] == 'd' && isdigit((unsigned char)t.name[1])) kleinND = std::max(kleinND, atoi(t.name.c_str() + 1) + 1);
     const bool animaStream = STREAM && model == "anima";   // Anima's blocks are "<i>.": they stream as "b<i>."
-    auto alias = [&](const std::string &n) {
+    auto alias = [kleinND, animaStream](const std::string &n) {
         const size_t dot = n.find('.');
         if (animaStream && dot != std::string::npos && dot > 0) {
             bool num = true;
@@ -349,6 +352,7 @@ static std::string loadGGUF(const std::string &path, const std::function<bool(co
         for (size_t i = 1; i < dot; i++) if (!isdigit((unsigned char)n[i])) return n;
         return "b" + std::to_string(atoi(n.c_str() + 1) + (n[0] == 's' ? kleinND : 0)) + n.substr(dot);
     };
+    streamName = alias;
     std::map<std::string, std::pair<const char *, int>> subs;   // "<name>.sc" sub-scales by table name "<name>.s"
     for (auto &t : tis) {
         auto k = kinds.find(t.name);

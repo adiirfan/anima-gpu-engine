@@ -5,6 +5,7 @@
 // rows rounded up to 128 (the extra rows stay zero and are masked).   env: DRAW=1 (whole picture)
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 
 namespace moss {
 static const int NB = 42, Dm = 3072, HEADS = 24, F = 8192, CTXD = 4096, VIN = 256;   // latent 128, padded to 256
@@ -167,18 +168,11 @@ static int run(const std::string &Rd, int loops) {
     sg.push_back(0.0f);
     std::vector<std::pair<std::string, double>> times;
     if (getenv("DRAW")) {
+        if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        for (size_t i = 0; i + 1 < sg.size(); i++) {
-            auto a = std::chrono::steady_clock::now();
-            setMod(sg[i]);
-            putLatent(x);
-            runStep(gstep, &times);
-            auto v = readH(Yout, (size_t)Ni * 128);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            for (size_t k = 0; k < x.size(); k++) x[k] += (sg[i + 1] - sg[i]) * v[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", i, sg[i], sg[i + 1], ms);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) {
+                setMod(s); putLatent(x); runStep(gstep, &times); return readH(Yout, (size_t)Ni * 128);
+            }, nullptr, nullptr, &total)) return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);

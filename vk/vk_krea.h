@@ -11,6 +11,7 @@
 // -> draw.f32 (h x w x 16); else img0.f32 / out0p.f32 check the first step.
 #pragma once
 #include "vkops.h"
+#include "../drawsamp.h"
 #include "gen/grpattn.spv.h"
 #include "gen/sgate.spv.h"
 
@@ -246,15 +247,10 @@ static int run(const std::string &Rd, int loops) {
         auto pidx = [&](int c, int y, int xx) { return ((size_t)(y / 2) * wp + xx / 2) * 64 + c * 4 + (y % 2) * 2 + xx % 2; };
         for (int c = 0; c < 16; c++) for (int y = 0; y < h; y++) for (int xx = 0; xx < wd; xx++)
             x[pidx(c, y, xx)] = nz[((size_t)c * h + y) * wd + xx];
+        if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        for (size_t si = 0; si + 1 < sg.size(); si++) {
-            auto a = std::chrono::steady_clock::now();
-            auto v = step(sg[si], x);
-            const double ms = secsSince(a) * 1000;
-            total += ms;
-            for (size_t k = 0; k < x.size(); k++) x[k] += (sg[si + 1] - sg[si]) * v[k];
-            printf("draw step %zu: sigma %.3f -> %.3f, %.1f ms\n", si, sg[si], sg[si + 1], ms);
-        }
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total))
+            return 1;
         std::vector<float> lat((size_t)h * wd * 16);
         for (int c = 0; c < 16; c++) for (int y = 0; y < h; y++) for (int xx = 0; xx < wd; xx++)
             lat[((size_t)y * wd + xx) * 16 + c] = x[pidx(c, y, xx)];

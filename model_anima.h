@@ -76,7 +76,7 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
     std::vector<CrossKV> ckv(NB);
     for (int i = 0; i < NB; i++) {
         std::string b = blk(i);
-        gemm(0, "gemm ctx", Xc, w(b + "ca_kv"), LK, 2 * Dm, CTXD, KVc);
+        linear(0, "gemm ctx", Xc, b + "ca_kv", LK, 2 * Dm, CTXD, KVc);   // with its LoRA, when there is one
         ckv[i] = crossKV(KVc, LK, 0, Dm / 8, w(b + "ca_kn"));
     }
     if (STREAM) {   // low-memory mode: the prompt's key/value tables are used only here (~235 MB fp16): give them back
@@ -159,33 +159,40 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
         const int steps = sg.size() > 1 ? (int)sg.size() - 1 : atoi(getenv("DRAW"));
         const int cool = getenv("DRAWCOOL") ? atoi(getenv("DRAWCOOL")) : 0;
         auto sh = [](double t) { return 3 * t / (1 + 2 * t); };
-        double total = 0;
-        for (int si = 0; si < steps; si++) {
-            if (cool) for (int k = 0; k < 600; k++) {
-                FILE *tf = fopen("/sys/class/thermal/thermal_zone31/temp", "r"); int t = 0;
-                if (tf) { if (fscanf(tf, "%d", &t) != 1) t = 0; fclose(tf); }
-                if (t <= cool) break;
-                usleep(500000);
-            }
-            const float s0 = sg.empty() ? (float)sh(1.0 - (double)si / steps) : sg[si],
-                        s1 = sg.empty() ? (si + 1 < steps ? (float)sh(1.0 - (double)(si + 1) / steps) : 0.0f) : sg[si + 1];
-            sigma = s0;
-            for (int k = 0; k < Dm / 2; k++) {
-                const float e = expf(-logf(10000.0f) * k / (Dm / 2)), a = s0 * e;
-                embraw[k] = cosf(a); embraw[Dm / 2 + k] = sinf(a);
-            }
-            clReleaseMemObject(Xp); Xp = toX(patches, N, 68);
-            clFinish(q); auto a = std::chrono::steady_clock::now();
-            step(false);
-            auto y = readOut();
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
-            total += ms;
-            for (int n = 0; n < N; n++) for (int C = 0; C < 16; C++) for (int pp = 0; pp < 4; pp++) {
-                const int k8 = (pp * 16 + C) / 8, j = (pp * 16 + C) % 8;
-                patches[(size_t)n * 68 + C * 4 + pp] += (s1 - s0) * (float)y[((size_t)k8 * N + n) * 8 + j];
-            }
-            printf("draw step %d: sigma %.3f -> %.3f, %.1f ms\n", si, s0, s1, ms); fflush(stdout);
+        if (sg.size() < 2) {   // no schedule from the app: shift 3 over DRAW steps
+            sg.clear();
+            for (int si = 0; si < steps; si++) sg.push_back((float)sh(1.0 - (double)si / steps));
+            sg.push_back(0.0f);
         }
+        // the 64 drawn features of each patch (the other 4 are its place), the noise scaled to the first level
+        std::vector<float> x((size_t)N * 64);
+        for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) x[(size_t)n * 64 + k] = patches[(size_t)n * 68 + k] * sg[0];
+        double total = 0;
+        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+                if (cool) for (int k = 0; k < 600; k++) {
+                    FILE *tf = fopen("/sys/class/thermal/thermal_zone31/temp", "r"); int t = 0;
+                    if (tf) { if (fscanf(tf, "%d", &t) != 1) t = 0; fclose(tf); }
+                    if (t <= cool) break;
+                    usleep(500000);
+                }
+                sigma = s0;
+                for (int k = 0; k < Dm / 2; k++) {
+                    const float e = expf(-logf(10000.0f) * k / (Dm / 2)), a = s0 * e;
+                    embraw[k] = cosf(a); embraw[Dm / 2 + k] = sinf(a);
+                }
+                for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
+                clReleaseMemObject(Xp); Xp = toX(patches, N, 68);
+                clFinish(q);
+                step(false);
+                auto y = readOut();
+                for (int n = 0; n < N; n++) for (int C = 0; C < 16; C++) for (int pp = 0; pp < 4; pp++) {
+                    const int k8 = (pp * 16 + C) / 8, j = (pp * 16 + C) % 8;
+                    v[(size_t)n * 64 + C * 4 + pp] = (float)y[((size_t)k8 * N + n) * 8 + j];
+                }
+                return true;
+            }, nullptr, nullptr, &total))
+            return 1;
+        for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(patches.data(), 4, patches.size(), f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());
