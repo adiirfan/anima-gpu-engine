@@ -43,6 +43,14 @@ static int run(const std::string &Rd, int loops) {
         fclose(f);
     }
     if (!nc || nc > T) { fprintf(stderr, "%s/info.txt missing or bad\n", Rd.c_str()); return 1; }
+    // guidance: the negative prompt's reader rows (nctx.f32, T rows as ctx.f32; its real length in nctx.txt) get their
+    // own prompt pass, kept keys / values and step graph, and the picture rows their own rotations
+    int ncn = 0;
+    const bool guided = drawGuidance() > 1.0f && fexists(Rd + "/nctx.f32");
+    if (guided) {
+        if (FILE *f = fopen((Rd + "/nctx.txt").c_str(), "r")) { if (fscanf(f, "%d", &ncn) != 1) ncn = 0; fclose(f); }
+        if (ncn < 1 || ncn > T) { fprintf(stderr, "nctx.txt: the negative prompt's length (1 to %d) is missing\n", T); return 1; }
+    }
     const int gh = PH / 16, gw = PW / 16, Ni = gh * gw, Na = pad128(Ni + T), NR = std::max(Ni, T);
     const int hc = headsPerPass(HEADS, Na), hcT = headsPerPass(HEADS, T);
     printf("%dx%d: %d picture rows, prompt %d of %d rows, attention over %d rows, %d heads at a time\n", PW, PH, Ni, nc, T, Na, hc);
@@ -50,17 +58,24 @@ static int run(const std::string &Rd, int loops) {
     // ---- rotations: prompt rows (p, p, p), picture rows (nc, y, x) centred ----
     std::vector<float> idt((size_t)T * 3), idi((size_t)Ni * 3), Pt, Qt, Pi, Qi;
     for (int p = 0; p < T; p++) idt[p * 3] = idt[p * 3 + 1] = idt[p * 3 + 2] = (float)p;
-    for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
-        float *pp = &idi[((size_t)y * gw + x) * 3];
-        pp[0] = (float)nc; pp[1] = (float)(y - (gh - gh / 2)); pp[2] = (float)(x - (gw - gw / 2));
-    }
-    rope(idt, T, Pt, Qt); rope(idi, Ni, Pi, Qi);
+    auto ropePic = [&](int nc, Buf &bPi, Buf &bQi) {
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+            float *pp = &idi[((size_t)y * gw + x) * 3];
+            pp[0] = (float)nc; pp[1] = (float)(y - (gh - gh / 2)); pp[2] = (float)(x - (gw - gw / 2));
+        }
+        rope(idi, Ni, Pi, Qi);
+        bPi = up(Pi.data(), Pi.size() * 4); bQi = up(Qi.data(), Qi.size() * 4);
+    };
+    rope(idt, T, Pt, Qt);
     Buf bPt = up(Pt.data(), Pt.size() * 4), bQt = up(Qt.data(), Qt.size() * 4);
-    Buf bPi = up(Pi.data(), Pi.size() * 4), bQi = up(Qi.data(), Qi.size() * 4);
+    Buf bPi, bQi, bPin, bQin;
+    ropePic(nc, bPi, bQi);
+    if (guided) ropePic(ncn, bPin, bQin);
 
     // ---- the prompt rows: RMS norm with txt_norm (its +1 is in the file) on the host ----
-    auto ctx = rdf(Rd + "/ctx.f32");
-    if (ctx.size() < (size_t)T * Dm) { fprintf(stderr, "ctx.f32 needs %d x %d numbers\n", T, Dm); return 1; }
+    auto promptIn = [&](const std::string &file, Buf &Xc) {
+    auto ctx = rdf(Rd + "/" + file);
+    if (ctx.size() < (size_t)T * Dm) { fprintf(stderr, "%s needs %d x %d numbers\n", file.c_str(), T, Dm); return false; }
     {
         const float *tn = (const float *)ft("txt_norm").src;
         for (int r = 0; r < T; r++) {
@@ -70,8 +85,12 @@ static int run(const std::string &Rd, int loops) {
             for (int k = 0; k < Dm; k++) ctx[(size_t)r * Dm + k] *= rs * tn[k];
         }
     }
-    Buf Xc = vk::buf((size_t)T * Dm * 2);
+    Xc = vk::buf((size_t)T * Dm * 2);
     putH(Xc, ctx.data(), (size_t)T * Dm);
+    return true;
+    };
+    Buf Xc, Xcn;
+    if (!promptIn("ctx.f32", Xc) || (guided && !promptIn("nctx.f32", Xcn))) return 1;
 
     // ---- work buffers ----
     auto zeroed = [](size_t bytes) { Buf b = vk::buf(bytes); memset(b.map, 0, bytes); return b; };
@@ -81,8 +100,12 @@ static int run(const std::string &Rd, int loops) {
     Buf Qh = zeroed((size_t)HEADS * Na * 128 * 2), Kh = zeroed((size_t)HEADS * Na * 128 * 2), Vh = zeroed((size_t)HEADS * Na * 128 * 2);
     Buf QhT = zeroed((size_t)HEADS * T * 128 * 2), KhT = zeroed((size_t)HEADS * T * 128 * 2), VhT = zeroed((size_t)HEADS * T * 128 * 2);
     Buf S = vk::buf(std::max((size_t)hc * Na * Na, (size_t)hcT * T * T) * 2);
-    std::vector<Buf> cK(NB), cV(NB);
+    std::vector<Buf> cK(NB), cV(NB), nK, nV;
     for (int b = 0; b < NB; b++) { cK[b] = vk::buf((size_t)HEADS * T * 128 * 2); cV[b] = vk::buf((size_t)HEADS * T * 128 * 2); }
+    if (guided) {
+        nK.resize(NB); nV.resize(NB);
+        for (int b = 0; b < NB; b++) { nK[b] = vk::buf((size_t)HEADS * T * 128 * 2); nV[b] = vk::buf((size_t)HEADS * T * 128 * 2); }
+    }
     scratch(NR, F);
     Buf bTemb = vk::buf(256 * 4), bT1 = vk::buf(Dm * 4), bTe = vk::buf(Dm * 4), bMod = vk::buf(4 * Dm * 4), bSc = vk::buf(Dm * 4);
     Buf mods = vk::buf(4 * Dm * 4), mods0 = vk::buf(4 * Dm * 4), fin = vk::buf(Dm * 4), zero = zeroed(Dm * 4);
@@ -98,7 +121,7 @@ static int run(const std::string &Rd, int loops) {
     gemv(wh("out_scale"), R(bTe), R(dummy), R(bSc), Dm, Dm, 1);
 
     // ---- graph 2: the prompt pass (once per picture) ----
-    vk::Graph gtxt; G = &gtxt;
+    auto recordTxt = [&](Buf &Xc, std::vector<Buf> &cK, std::vector<Buf> &cV, const int nc) {
     rotX("txt_in1", R(Xc), Dm, Dm, T);
     mulq(1, "txt_in1", "txt_in1", R(C1), R(dummy), R(dummy), T);
     rotX("txt_in2", R(C1), Dm, Dm, T);
@@ -121,9 +144,14 @@ static int run(const std::string &Rd, int loops) {
         rotX(p + "down", R(Hh), F, F, T);
         mulq(2, "down", p + "down", R(dummy), R(resT), part(mods0, 3), T);
     }
+    };
+    vk::Graph gtxt; G = &gtxt;
+    recordTxt(Xc, cK, cV, nc);
+    vk::Graph gtxtn;
+    if (guided) { G = &gtxtn; recordTxt(Xcn, nK, nV, ncn); }
 
     // ---- graph 3: one step over the picture rows ----
-    vk::Graph gstep; G = &gstep;
+    auto recordStep = [&](std::vector<Buf> &cK, std::vector<Buf> &cV, Buf &bPi, Buf &bQi, const int nc) {
     mulh(3, "img_in", 0, R(Ximg), R(wh("img_in")), R(dummy), R(res), Ni, Dm, 64, 64, 64, Dm);
     for (int b = 0; b < NB; b++) {
         const std::string p = "b" + std::to_string(b) + ".";
@@ -145,6 +173,11 @@ static int run(const std::string &Rd, int loops) {
     }
     lnmod(R(res), R(zero), R(fin), R(Xa), Ni, Dm);
     mulh(0, "final", 0, R(Xa), R(wh("proj_out")), R(Yout), R(dummy), Ni, 64, Dm, Dm, Dm, 64);
+    };
+    vk::Graph gstep; G = &gstep;
+    recordStep(cK, cV, bPi, bQi, nc);
+    vk::Graph gnstep;
+    if (guided) { G = &gnstep; recordStep(nK, nV, bPin, bQin, ncn); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step\n",
@@ -168,6 +201,7 @@ static int run(const std::string &Rd, int loops) {
         auto a = std::chrono::steady_clock::now();
         modsFor(0.0f, mods0);
         runG(gtxt, nullptr);
+        if (guided) runG(gtxtn, nullptr);
         printf("prompt pass %.0f ms\n", secsSince(a) * 1000);
     }
 
@@ -175,17 +209,22 @@ static int run(const std::string &Rd, int loops) {
     auto x = rdf(Rd + "/noise.f32"), sg = rdf(Rd + "/sigmas.f32");
     if (x.size() != (size_t)Ni * 64) { fprintf(stderr, "noise.f32 needs %d x 64 numbers\n", Ni); return 1; }
     sg.push_back(0.0f);
+    vk::Graph *useStep = &gstep;   // which prompt the step runs on
     auto step = [&](float s, const std::vector<float> &x) {
         putH(Ximg, x.data(), x.size());
         modsFor(s, mods);
-        runG(gstep, &times);
+        runG(*useStep, &times);
         return readH(Yout, (size_t)Ni * 64);
     };
     if (getenv("DRAW")) {
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total))
-            return 1;
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useStep = &gnstep; v = step(s, x); useStep = &gstep; return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);
