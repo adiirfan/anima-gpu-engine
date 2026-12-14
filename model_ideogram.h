@@ -7,7 +7,7 @@
 // inputs (one per tap) into the prompt rows. The model is fed 1 - sigma; its output is negated by the packer.
 // Picture rows use the latent's own channel order (c * 4 + pi * 2 + pj); the packer permutes the layers to match.
 // Test runner folder: info.txt "T h w [rh rw]", ctx.f32 (T x 53248), noise.f32 (Ni x 128), sigmas.f32, out.f32 (the
-// first step's direction, optional), ref.f32 (edit: the reference latent, 128 x rh x rw, model space).
+// first step's direction, optional), ref.f32 (edit: the reference latent, rh x rw rows of 128, model space).
 // Guidance: nctx.f32 (Tn x 53248) is the negative prompt; it runs with the same picture and reference.
 // An edit drops the last 3 rows of both prompts, as ComfyUI does (the reader rows are given whole).
 #pragma once
@@ -203,8 +203,8 @@ static int run(const std::string &R, int loops) {
     // ---- the reference rows' input (once): ComfyUI's token order (patch row, patch col, row cell, pi, col cell, pj, c) ----
     cl_mem Xref = nullptr;
     if (edit) {
-        auto lat = rdf(R + "/ref.f32");   // (32 * 4, rh, rw): channel c * 4 + pi * 2 + pj
-        if ((int)lat.size() != 128 * rh * rw) { fprintf(stderr, "ref.f32 must hold 128 x %d x %d\n", rh, rw); return 1; }
+        auto lat = rdf(R + "/ref.f32");   // (rh x rw rows of 128): channel c * 4 + pi * 2 + pj
+        if ((int)lat.size() != 128 * rh * rw) { fprintf(stderr, "ref.f32 must hold %d x %d rows of 128\n", rh, rw); return 1; }
         std::vector<float> xr((size_t)NA * 512, 0.0f);
         const int gh = rh / 2, gw = rw / 2;
         for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
@@ -212,7 +212,7 @@ static int run(const std::string &R, int loops) {
             int k = 0;
             for (int ry = 0; ry < 2; ry++) for (int pi = 0; pi < 2; pi++) for (int rx = 0; rx < 2; rx++) for (int pj = 0; pj < 2; pj++)
                 for (int c = 0; c < 32; c++, k++)
-                    o[k] = lat[((size_t)(c * 4 + pi * 2 + pj) * rh + (2 * y + ry)) * rw + (2 * x + rx)];
+                    o[k] = lat[((size_t)(2 * y + ry) * rw + (2 * x + rx)) * 128 + c * 4 + pi * 2 + pj];
         }
         Xref = toX(xr, NA, 512);
     }

@@ -150,8 +150,8 @@ static int run(const std::string &Rd, int loops) {
 
     // ---- the reference rows' input (once): ComfyUI's token order (patch row, patch col, row cell, pi, col cell, pj, c) ----
     if (edit) {
-        auto lat = rdf(Rd + "/ref.f32");   // (128, rh, rw): channel c * 4 + pi * 2 + pj
-        if ((int)lat.size() != 128 * rh * rw) { fprintf(stderr, "ref.f32 must hold 128 x %d x %d\n", rh, rw); return 1; }
+        auto lat = rdf(Rd + "/ref.f32");   // (rh x rw rows of 128): channel c * 4 + pi * 2 + pj
+        if ((int)lat.size() != 128 * rh * rw) { fprintf(stderr, "ref.f32 must hold %d x %d rows of 128\n", rh, rw); return 1; }
         std::vector<float> xr((size_t)Nr * 512);
         const int gh = rh / 2, gw = rw / 2;
         for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
@@ -159,7 +159,7 @@ static int run(const std::string &Rd, int loops) {
             int k = 0;
             for (int ry = 0; ry < 2; ry++) for (int pi = 0; pi < 2; pi++) for (int rx = 0; rx < 2; rx++) for (int pj = 0; pj < 2; pj++)
                 for (int c = 0; c < 32; c++, k++)
-                    o[k] = lat[((size_t)(c * 4 + pi * 2 + pj) * rh + (2 * y + ry)) * rw + (2 * x + rx)];
+                    o[k] = lat[((size_t)(2 * y + ry) * rw + (2 * x + rx)) * 128 + c * 4 + pi * 2 + pj];
         }
         Xref = vk::buf(xr.size() * 2);
         putH(Xref, xr.data(), xr.size());
