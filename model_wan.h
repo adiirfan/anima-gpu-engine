@@ -73,8 +73,10 @@ static int run(const std::string &R, int loops) {
     }
 
     // ---- the prompt: text layers, then every block's cross-attention keys / values, once per video ----
-    std::vector<CrossKV> ckv(NB);
-    {
+    // guidance: the negative prompt's reader rows (nctx.f32, the same Lt rows) get their own keys / values
+    const bool guided = drawGuidance() > 1.0f && access((R + "/nctx.f32").c_str(), R_OK) == 0;
+    std::vector<CrossKV> ckv(NB), nkv;
+    auto promptKV = [&](cl_mem Xctx, std::vector<CrossKV> &ckv) {
         auto a = std::chrono::steady_clock::now();
         cl_mem C1 = img(Lt, Dm / 8), C2 = img(Lt, Dm / 8), KV = img(Lt, 2 * Dm / 8);
         linear(1, "txt1", Xctx, "txt1", Lt, Dm, CTXD, C1);
@@ -88,7 +90,17 @@ static int run(const std::string &R, int loops) {
         clFinish(q);
         clReleaseMemObject(C1); clReleaseMemObject(C2); clReleaseMemObject(KV);
         printf("prompt prepared in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
+    };
+    promptKV(Xctx, ckv);
+    if (guided) {
+        auto nv = rdf(R + "/nctx.f32");
+        if (nv.size() != ctxv.size()) { fprintf(stderr, "nctx.f32 needs the same %d x %d numbers as ctx.f32\n", Lt, CTXD); return 1; }
+        cl_mem Xn = toX(nv, Lt, CTXD);
+        nkv.resize(NB);
+        promptKV(Xn, nkv);
+        clReleaseMemObject(Xn);
     }
+    std::vector<CrossKV> *useKV = &ckv;   // which prompt the step runs on
 
     auto check = [&](const char *what, const char *file) {
         std::vector<float> raw((size_t)N * Dm), out((size_t)N * Dm);
@@ -134,7 +146,7 @@ static int run(const std::string &R, int loops) {
             attnCore(N, O);
             for (int r = 0; r < nr; r++) linear(2, "o", O, b + "o", N, Dm, Dm, res, M_(r)[2], r0[r], r1[r]);
             normLinear(0, "cq", res, w(b + "n3b"), w(b + "n3w"), b + "cq", N, Dm, Dm, QKV);
-            crossAttn(QKV, N, 0, w(b + "cqn"), ckv[i], 0.0f, O);
+            crossAttn(QKV, N, 0, w(b + "cqn"), (*useKV)[i], 0.0f, O);
             linear(2, "co", O, b + "co", N, Dm, Dm, res, bOnes);
             for (int r = 0; r < nr; r++)
                 normLinear(1, "ff1", res, M_(r)[3], M_(r)[4], b + "ff1", N, F, Dm, Hh, nullptr, r0[r], r1[r]);
@@ -172,15 +184,22 @@ static int run(const std::string &R, int loops) {
         std::copy(first.begin(), first.end(), x.begin());
         if (sg[0] != 1.0f) for (size_t k = first.size(); k < x.size(); k++) x[k] *= sg[0];   // the noise, not frame 0
         double total = 0;
-        if (!drawSteps(x, sg, samp::LCM, [&](const std::vector<float> &x, float s) {
+        auto dir = [&](const std::vector<float> &x, float s) {
                 sigma = s;
                 fillPatches(x);
                 clReleaseMemObject(Ximg); Ximg = toX(ia, N, PIN);
                 clFinish(q);
                 step(false);
                 return readOut();
-            }, nullptr, [&](std::vector<float> &x) { std::copy(first.begin(), first.end(), x.begin()); }, &total))   // frame 0 stays the picture
-            return 1;
+            };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useKV = &nkv; v = dir(x, s); useKV = &ckv;
+            return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::LCM, dir, nullptr,
+                                    [&](std::vector<float> &x) { std::copy(first.begin(), first.end(), x.begin()); }, &total);   // frame 0 stays the picture
+        drawNeg = nullptr;
+        if (!drew) return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, x.size(), f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());
