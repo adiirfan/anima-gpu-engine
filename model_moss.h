@@ -137,6 +137,8 @@ static int run(const std::string &R, int loops) {
     promptRows(rdf(R + "/ctx.f32"), nc, resT);
     if (guided) promptRows(rdf(R + "/nctx.f32"), ncn, resTn);
     cl_mem useT = resT, useP = bP, useQ = bQ; int useNc = nc;   // which prompt the step runs on
+    const DrawSlg slg = drawSlg();
+    int skipBlock = -1;   // the negative pass's left-out block this step (skip-layer guidance), -1 none
 
     auto readRows = [&](cl_mem im, int n, int C) {   // X-layout image -> rows (n x C)
         std::vector<h16> y((size_t)n * C);
@@ -164,6 +166,7 @@ static int run(const std::string &R, int loops) {
         for (int b = 0; b < NB; b++) {
             const std::string p = "b" + std::to_string(b) + ".";
             streamer.use(b, NB);
+            if (b == skipBlock) continue;
             auto &m = mods[b];
             normLinear(0, "qkv", res, m[0], m[1], p + "qkv", N, 3 * Dm, Dm, QKV);
             attnPrep(QKV, N, 0, N, 0, Dm / 8, 2 * Dm / 8, w(p + "qn"), w(p + "kn"), useP, useQ);
@@ -183,9 +186,9 @@ static int run(const std::string &R, int loops) {
         double total = 0;
         auto dir = [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); };
         if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
-            useT = resTn; useP = bPn; useQ = bQn; useNc = ncn;
+            useT = resTn; useP = bPn; useQ = bQn; useNc = ncn; skipBlock = s >= slg.end ? slg.block : -1;
             v = dir(x, s);
-            useT = resT; useP = bP; useQ = bQ; useNc = nc;
+            useT = resT; useP = bP; useQ = bQ; useNc = nc; skipBlock = -1;
             return v.size() == x.size();
         };
         const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);

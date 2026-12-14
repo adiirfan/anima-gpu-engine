@@ -125,7 +125,8 @@ static int run(const std::string &Rd, int loops) {
     gemv(wh("mod"), R(bE), R(wf("mod.b")), R(bMod), 6 * Dm, Dm, 0);
     gemv(wh("hmod"), R(bE), R(wf("hmod.b")), R(bHm), 2 * Dm, Dm, 0);
     // ---- graph 3: one step ----
-    auto recordStep = [&](Buf &resT, Buf &Qh, Buf &Kh, Buf &Vh, Buf &bP, Buf &bQ, int nc) {
+    // skip: a block left out (skip-layer guidance); its segment stays, empty, so streaming still fills block b at b
+    auto recordStep = [&](Buf &resT, Buf &Qh, Buf &Kh, Buf &Vh, Buf &bP, Buf &bQ, int nc, int skip) {
         const int Nt = Ni + nc, Na = pad128(Nt);
         rotX("vin", R(Xin), VIN, VIN, Ni);
         mulq(3, "vin", "vin", R(dummy), R(res), R(dummy), Ni);
@@ -133,6 +134,7 @@ static int run(const std::string &Rd, int loops) {
         for (int b = 0; b < NB; b++) {
             const std::string p = "b" + std::to_string(b) + ".";
             if (b) G->mark();   // segment b: block b
+            if (b == skip) continue;
             const size_t m = (size_t)b * 6;
             rotLn(p + "qkv", R(res), part(mAll, m), part(mAll, m + 1), Dm, Nt, 1e-6f, true);
             mulq(0, "qkv", p + "qkv", R(QKV), R(dummy), R(dummy), Nt);
@@ -149,9 +151,11 @@ static int run(const std::string &Rd, int loops) {
         mulq(0, "fout", "fout", R(Yout), R(dummy), R(dummy), Ni);
     };
     vk::Graph gstep; G = &gstep;
-    recordStep(resT, Qh, Kh, Vh, bP, bQ, nc);
-    vk::Graph gnstep;
-    if (guided) { G = &gnstep; recordStep(resTn, Qhn, Khn, Vhn, bPn, bQn, ncn); }
+    recordStep(resT, Qh, Kh, Vh, bP, bQ, nc, -1);
+    const DrawSlg slg = drawSlg();
+    vk::Graph gnstep, gnslg;   // the negative pass, and the same without the skip-layer block
+    if (guided) { G = &gnstep; recordStep(resTn, Qhn, Khn, Vhn, bPn, bQn, ncn, -1); }
+    if (guided && slg.block >= 0 && slg.block < NB) { G = &gnslg; recordStep(resTn, Qhn, Khn, Vhn, bPn, bQn, ncn, slg.block); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step\n",
@@ -209,7 +213,8 @@ static int run(const std::string &Rd, int loops) {
             setMod(s); putLatent(x); runStep(*useStep, &times); return readH(Yout, (size_t)Ni * 128);
         };
         if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
-            useStep = &gnstep; v = dir(x, s); useStep = &gstep; return v.size() == x.size();
+            useStep = slg.block >= 0 && slg.block < NB && s >= slg.end ? &gnslg : &gnstep;
+            v = dir(x, s); useStep = &gstep; return v.size() == x.size();
         };
         const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
         drawNeg = nullptr;

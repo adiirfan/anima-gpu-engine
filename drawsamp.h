@@ -19,6 +19,14 @@
 // (same arguments as a step, the direction into the last one). Every step then also runs the negative prompt and the
 // direction becomes u + g (c - u), ComfyUI's cfg; at 1 nothing else runs, as there.
 static std::function<bool(const std::vector<float> &, float, std::vector<float> &)> drawNeg;
+// skip-layer guidance, SLG="<block> <noise level>": the negative pass leaves that block out while the noise level is
+// at or above the given one (MOSS Base, as on the AI chip). block -1: off.
+struct DrawSlg { int block = -1; float end = 0.0f; };
+static DrawSlg drawSlg() {
+    DrawSlg d;
+    if (const char *e = getenv("SLG")) if (sscanf(e, "%d %f", &d.block, &d.end) != 2) d.block = -1;
+    return d;
+}
 static float drawGuidance() {
     const char *g = getenv("GUIDANCE");
     return g && *g ? (float)atof(g) : 1.0f;
