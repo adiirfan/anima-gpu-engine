@@ -33,30 +33,47 @@ static int run(const std::string &Rd, int loops) {
     int nc = 0, PW = 0, PH = 0;
     if (FILE *f = fopen((Rd + "/info.txt").c_str(), "r")) { if (fscanf(f, "%d %d %d", &nc, &PW, &PH) != 3) nc = 0; fclose(f); }
     if (!nc) { fprintf(stderr, "%s/info.txt missing or bad\n", Rd.c_str()); return 1; }
-    const int gh = PH / 16, gw = PW / 16, Ni = gh * gw, Nt = Ni + nc, Na = pad128(Nt), Ta = pad128(nc);
-    const int hc = headsPerPass(HEADS, Na);
-    printf("%dx%d: %d picture + %d prompt rows, attention over %d rows, %d heads at a time\n", PW, PH, Ni, nc, Na, hc);
+    // guidance: the negative prompt's reader rows (nctx.f32, its own length ncn) get their own prompt graph, step
+    // graph, rotations (the picture rows' depend on the prompt length) and attention tables; sizes for the longer
+    const bool guided = drawGuidance() > 1.0f && fexists(Rd + "/nctx.f32");
+    const int ncn = guided ? (int)(rdf(Rd + "/nctx.f32").size() / CTXD) : 0, ncM = std::max(nc, ncn);
+    const int gh = PH / 16, gw = PW / 16, Ni = gh * gw, NtM = Ni + ncM, NaM = pad128(NtM), TaM = pad128(ncM);
+    const int hc = headsPerPass(HEADS, NaM);
+    printf("%dx%d: %d picture + %d prompt rows, attention over %d rows, %d heads at a time\n", PW, PH, Ni, nc, pad128(Ni + nc), hc);
 
     // ---- rotations: picture rows (0, nc, y - (h-1)/2, x - (w-1)/2), prompt rows (0, i, 0, 0) ----
-    std::vector<float> ids((size_t)Nt * 4, 0.0f), idt((size_t)nc * 4, 0.0f), P, Q, Pt, Qt;
-    for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
-        float *p = &ids[((size_t)y * gw + x) * 4];
-        p[1] = (float)nc; p[2] = y - (gh - 1) / 2.0f; p[3] = x - (gw - 1) / 2.0f;
-    }
-    for (int i = 0; i < nc; i++) { ids[((size_t)Ni + i) * 4 + 1] = (float)i; idt[(size_t)i * 4 + 1] = (float)i; }
-    rope(ids, Nt, P, Q); rope(idt, nc, Pt, Qt);
-    Buf bP = up(P.data(), P.size() * 4), bQ = up(Q.data(), Q.size() * 4), bPt = up(Pt.data(), Pt.size() * 4), bQt = up(Qt.data(), Qt.size() * 4);
+    auto ropeFor = [&](int nc, Buf &bP, Buf &bQ, Buf &bPt, Buf &bQt) {
+        const int Nt = Ni + nc;
+        std::vector<float> ids((size_t)Nt * 4, 0.0f), idt((size_t)nc * 4, 0.0f), P, Q, Pt, Qt;
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+            float *p = &ids[((size_t)y * gw + x) * 4];
+            p[1] = (float)nc; p[2] = y - (gh - 1) / 2.0f; p[3] = x - (gw - 1) / 2.0f;
+        }
+        for (int i = 0; i < nc; i++) { ids[((size_t)Ni + i) * 4 + 1] = (float)i; idt[(size_t)i * 4 + 1] = (float)i; }
+        rope(ids, Nt, P, Q); rope(idt, nc, Pt, Qt);
+        bP = up(P.data(), P.size() * 4); bQ = up(Q.data(), Q.size() * 4); bPt = up(Pt.data(), Pt.size() * 4); bQt = up(Qt.data(), Qt.size() * 4);
+    };
+    Buf bP, bQ, bPt, bQt, bPn, bQn, bPtn, bQtn;
+    ropeFor(nc, bP, bQ, bPt, bQt);
+    if (guided) ropeFor(ncn, bPn, bQn, bPtn, bQtn);
 
     // ---- buffers ----
-    Buf res = vk::buf((size_t)Nt * Dm * 4), resT = vk::buf((size_t)nc * Dm * 4);
-    Buf QKV = vk::buf((size_t)Nt * 3 * Dm * 2), O = vk::buf((size_t)Na * Dm * 2), Hh = vk::buf((size_t)Nt * F * 2);
+    Buf res = vk::buf((size_t)NtM * Dm * 4), resT = vk::buf((size_t)nc * Dm * 4);
+    Buf QKV = vk::buf((size_t)NtM * 3 * Dm * 2), O = vk::buf((size_t)NaM * Dm * 2), Hh = vk::buf((size_t)NtM * F * 2);
     Buf Yout = vk::buf((size_t)Ni * 128 * 2), Xin = vk::buf((size_t)Ni * VIN * 2), Xc = vk::buf((size_t)nc * CTXD * 2);
     memset(Xin.map, 0, Xin.size);
     auto zeroed = [](size_t bytes) { Buf b = vk::buf(bytes); memset(b.map, 0, bytes); return b; };   // attention rows past the last stay zero
+    const int Na = pad128(Ni + nc), Ta = pad128(nc), Nan = pad128(Ni + ncn), Tan = pad128(ncn);
     Buf Qh = zeroed((size_t)HEADS * Na * 256), Kh = zeroed((size_t)HEADS * Na * 256), Vh = zeroed((size_t)HEADS * Na * 256);
     Buf QhT = zeroed((size_t)HEADS * Ta * 256), KhT = zeroed((size_t)HEADS * Ta * 256), VhT = zeroed((size_t)HEADS * Ta * 256);
-    Buf S = vk::buf(std::max((size_t)hc * Na * Na, (size_t)HEADS * Ta * Ta) * 2);
-    scratch(Nt, F);
+    Buf resTn, Xcn, Qhn, Khn, Vhn, QhTn, KhTn, VhTn;
+    if (guided) {
+        resTn = vk::buf((size_t)ncn * Dm * 4); Xcn = vk::buf((size_t)ncn * CTXD * 2);
+        Qhn = zeroed((size_t)HEADS * Nan * 256); Khn = zeroed((size_t)HEADS * Nan * 256); Vhn = zeroed((size_t)HEADS * Nan * 256);
+        QhTn = zeroed((size_t)HEADS * Tan * 256); KhTn = zeroed((size_t)HEADS * Tan * 256); VhTn = zeroed((size_t)HEADS * Tan * 256);
+    }
+    Buf S = vk::buf(std::max((size_t)hc * NaM * NaM, (size_t)HEADS * TaM * TaM) * 2);
+    scratch(NtM, F);
     Buf bTemb = vk::buf(256 * 4), bT1 = vk::buf(Dm * 4), bE = vk::buf(Dm * 4), bMod = vk::buf(6 * Dm * 4), bHm = vk::buf(2 * Dm * 4);
     Buf mAll = vk::buf((size_t)NB * 6 * Dm * 4), mHead = vk::buf(2 * Dm * 4), bZero = zeroed(Dm * 4), bOnes = vk::buf(Dm * 4);
     for (int k = 0; k < Dm; k++) ((float *)bOnes.map)[k] = 1.0f;
@@ -73,28 +90,34 @@ static int run(const std::string &Rd, int loops) {
     };
 
     // ---- graph 1: the prompt's own 2 blocks, once per picture (norm weight only: sc = n - 1, gates 1) ----
-    vk::Graph gtxt; G = &gtxt;
     std::vector<Buf> tsc;
     for (int j = 0; j < 2; j++) for (const char *nn : {"n1", "n2"}) {
         auto a = vec("tb" + std::to_string(j) + "." + nn);
         for (auto &v : a) v -= 1.0f;
         tsc.push_back(up(a.data(), Dm * 4));
     }
-    rotX("tproj", R(Xc), CTXD, CTXD, nc);
-    mulq(3, "tproj", "tproj", R(dummy), R(resT), R(dummy), nc);
-    for (int j = 0; j < 2; j++) {
-        const std::string p = "tb" + std::to_string(j) + ".";
-        rotLn(p + "qkv", R(resT), R(bZero), R(tsc[j * 2]), Dm, nc, 1e-6f, true);
-        mulq(0, "qkv", p + "qkv", R(QKV), R(dummy), R(dummy), nc);
-        qkvPrep(p, QhT, KhT, VhT, bPt, bQt, nc, Ta);
-        attend(QhT, KhT, VhT, S, R(O), Ta, nc, HEADS, HEADS, Dm);
-        rotX(p + "o", R(O), Dm, Dm, nc);
-        mulq(2, "o", p + "o", R(dummy), R(resT), R(bOnes), nc);
-        rotLn(p + "mlp_in", R(resT), R(bZero), R(tsc[j * 2 + 1]), Dm, nc, 1e-6f, true);
-        mulq(5, "mlp_in", p + "mlp_in", R(Hh), R(dummy), R(dummy), nc);
-        rotX(p + "down", R(Hh), F, F, nc);
-        mulq(2, "down", p + "down", R(dummy), R(resT), R(bOnes), nc);
-    }
+    auto recordTxt = [&](Buf &Xc, Buf &resT, Buf &QhT, Buf &KhT, Buf &VhT, Buf &bPt, Buf &bQt, int nc) {
+        const int Ta = pad128(nc);
+        rotX("tproj", R(Xc), CTXD, CTXD, nc);
+        mulq(3, "tproj", "tproj", R(dummy), R(resT), R(dummy), nc);
+        for (int j = 0; j < 2; j++) {
+            const std::string p = "tb" + std::to_string(j) + ".";
+            rotLn(p + "qkv", R(resT), R(bZero), R(tsc[j * 2]), Dm, nc, 1e-6f, true);
+            mulq(0, "qkv", p + "qkv", R(QKV), R(dummy), R(dummy), nc);
+            qkvPrep(p, QhT, KhT, VhT, bPt, bQt, nc, Ta);
+            attend(QhT, KhT, VhT, S, R(O), Ta, nc, HEADS, HEADS, Dm);
+            rotX(p + "o", R(O), Dm, Dm, nc);
+            mulq(2, "o", p + "o", R(dummy), R(resT), R(bOnes), nc);
+            rotLn(p + "mlp_in", R(resT), R(bZero), R(tsc[j * 2 + 1]), Dm, nc, 1e-6f, true);
+            mulq(5, "mlp_in", p + "mlp_in", R(Hh), R(dummy), R(dummy), nc);
+            rotX(p + "down", R(Hh), F, F, nc);
+            mulq(2, "down", p + "down", R(dummy), R(resT), R(bOnes), nc);
+        }
+    };
+    vk::Graph gtxt; G = &gtxt;
+    recordTxt(Xc, resT, QhT, KhT, VhT, bPt, bQt, nc);
+    vk::Graph gtxtn;
+    if (guided) { G = &gtxtn; recordTxt(Xcn, resTn, QhTn, KhTn, VhTn, bPtn, bQtn, ncn); }
     // ---- graph 2: the shared modulation's raw vectors (the host folds in the norms) ----
     vk::Graph gmod; G = &gmod;
     gemv(wh("t1"), R(bTemb), R(wf("t1.b")), R(bT1), Dm, 256, 0);
@@ -102,27 +125,33 @@ static int run(const std::string &Rd, int loops) {
     gemv(wh("mod"), R(bE), R(wf("mod.b")), R(bMod), 6 * Dm, Dm, 0);
     gemv(wh("hmod"), R(bE), R(wf("hmod.b")), R(bHm), 2 * Dm, Dm, 0);
     // ---- graph 3: one step ----
+    auto recordStep = [&](Buf &resT, Buf &Qh, Buf &Kh, Buf &Vh, Buf &bP, Buf &bQ, int nc) {
+        const int Nt = Ni + nc, Na = pad128(Nt);
+        rotX("vin", R(Xin), VIN, VIN, Ni);
+        mulq(3, "vin", "vin", R(dummy), R(res), R(dummy), Ni);
+        copyf(R(resT), R(res, (size_t)Ni * Dm * 4), (size_t)nc * Dm);   // the prompt rows, fresh every step
+        for (int b = 0; b < NB; b++) {
+            const std::string p = "b" + std::to_string(b) + ".";
+            if (b) G->mark();   // segment b: block b
+            const size_t m = (size_t)b * 6;
+            rotLn(p + "qkv", R(res), part(mAll, m), part(mAll, m + 1), Dm, Nt, 1e-6f, true);
+            mulq(0, "qkv", p + "qkv", R(QKV), R(dummy), R(dummy), Nt);
+            qkvPrep(p, Qh, Kh, Vh, bP, bQ, Nt, Na);
+            attend(Qh, Kh, Vh, S, R(O), Na, Nt, HEADS, hc, Dm);
+            rotX(p + "o", R(O), Dm, Dm, Nt);
+            mulq(2, "o", p + "o", R(dummy), R(res), part(mAll, m + 2), Nt);
+            rotLn(p + "mlp_in", R(res), part(mAll, m + 3), part(mAll, m + 4), Dm, Nt, 1e-6f, true);
+            mulq(5, "mlp_in", p + "mlp_in", R(Hh), R(dummy), R(dummy), Nt);
+            rotX(p + "down", R(Hh), F, F, Nt);
+            mulq(2, "down", p + "down", R(dummy), R(res), part(mAll, m + 5), Nt);
+        }
+        rotLn("fout", R(res), part(mHead, 0), part(mHead, 1), Dm, Ni, 1e-6f, true);
+        mulq(0, "fout", "fout", R(Yout), R(dummy), R(dummy), Ni);
+    };
     vk::Graph gstep; G = &gstep;
-    rotX("vin", R(Xin), VIN, VIN, Ni);
-    mulq(3, "vin", "vin", R(dummy), R(res), R(dummy), Ni);
-    copyf(R(resT), R(res, (size_t)Ni * Dm * 4), (size_t)nc * Dm);   // the prompt rows, fresh every step
-    for (int b = 0; b < NB; b++) {
-        const std::string p = "b" + std::to_string(b) + ".";
-        if (b) G->mark();   // segment b: block b
-        const size_t m = (size_t)b * 6;
-        rotLn(p + "qkv", R(res), part(mAll, m), part(mAll, m + 1), Dm, Nt, 1e-6f, true);
-        mulq(0, "qkv", p + "qkv", R(QKV), R(dummy), R(dummy), Nt);
-        qkvPrep(p, Qh, Kh, Vh, bP, bQ, Nt, Na);
-        attend(Qh, Kh, Vh, S, R(O), Na, Nt, HEADS, hc, Dm);
-        rotX(p + "o", R(O), Dm, Dm, Nt);
-        mulq(2, "o", p + "o", R(dummy), R(res), part(mAll, m + 2), Nt);
-        rotLn(p + "mlp_in", R(res), part(mAll, m + 3), part(mAll, m + 4), Dm, Nt, 1e-6f, true);
-        mulq(5, "mlp_in", p + "mlp_in", R(Hh), R(dummy), R(dummy), Nt);
-        rotX(p + "down", R(Hh), F, F, Nt);
-        mulq(2, "down", p + "down", R(dummy), R(res), part(mAll, m + 5), Nt);
-    }
-    rotLn("fout", R(res), part(mHead, 0), part(mHead, 1), Dm, Ni, 1e-6f, true);
-    mulq(0, "fout", "fout", R(Yout), R(dummy), R(dummy), Ni);
+    recordStep(resT, Qh, Kh, Vh, bP, bQ, nc);
+    vk::Graph gnstep;
+    if (guided) { G = &gnstep; recordStep(resTn, Qhn, Khn, Vhn, bPn, bQn, ncn); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step\n",
@@ -135,6 +164,11 @@ static int run(const std::string &Rd, int loops) {
         if (ctx.size() < (size_t)nc * CTXD) { fprintf(stderr, "ctx.f32 has fewer than %d rows\n", nc); return 1; }
         putH(Xc, ctx.data(), (size_t)nc * CTXD);
         gtxt.run();
+        if (guided) {
+            auto nctx = rdf(Rd + "/nctx.f32");
+            putH(Xcn, nctx.data(), (size_t)ncn * CTXD);
+            gtxtn.run();
+        }
         printf("prompt blocks %.0f ms\n", secsSince(a) * 1000);
         const size_t freed = dropTables([](const std::string &n) { return n == "tproj" || !n.compare(0, 2, "tb"); });
         printf("freed %.0f MB used only for the prompt\n", freed / 1e6);
@@ -170,9 +204,16 @@ static int run(const std::string &Rd, int loops) {
     if (getenv("DRAW")) {
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) {
-                setMod(s); putLatent(x); runStep(gstep, &times); return readH(Yout, (size_t)Ni * 128);
-            }, nullptr, nullptr, &total)) return 1;
+        vk::Graph *useStep = &gstep;   // which prompt the step runs on
+        auto dir = [&](const std::vector<float> &x, float s) {
+            setMod(s); putLatent(x); runStep(*useStep, &times); return readH(Yout, (size_t)Ni * 128);
+        };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useStep = &gnstep; v = dir(x, s); useStep = &gstep; return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);

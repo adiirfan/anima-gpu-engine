@@ -31,7 +31,11 @@ static int run(const std::string &R, int loops) {
     int nc = 0, PW = 0, PH = 0;
     if (FILE *f = fopen((R + "/info.txt").c_str(), "r")) { if (fscanf(f, "%d %d %d", &nc, &PW, &PH) != 3) nc = 0; fclose(f); }
     if (!nc) { fprintf(stderr, "%s/info.txt missing or bad\n", R.c_str()); return 1; }
-    const int gh = PH / 16, gw = PW / 16, Ni = gh * gw, Tp = (nc + 7) / 8 * 8, N = Ni + Tp;
+    // guidance: the negative prompt's reader rows (nctx.f32, its own length ncn) get their own prompt rows and
+    // rotations (picture rows' rotations depend on the prompt length); rows are sized for the longer prompt
+    const bool guided = drawGuidance() > 1.0f && access((R + "/nctx.f32").c_str(), R_OK) == 0;
+    const int ncn = guided ? (int)(rdf(R + "/nctx.f32").size() / CTXD) : 0;
+    const int gh = PH / 16, gw = PW / 16, Ni = gh * gw, Tp = (std::max(nc, ncn) + 7) / 8 * 8, N = Ni + Tp;
     if (Ni % 8) { fprintf(stderr, "picture rows must be a multiple of 8\n"); return 1; }
     if (!getenv("QGS")) QGS = 32;
     BIASES = 1; RMSN = 1; SITU = 1;
@@ -40,18 +44,26 @@ static int run(const std::string &R, int loops) {
     printf("%dx%d: %d picture rows + prompt %d (padded %d), attention %d heads at a time\n", PW, PH, Ni, nc, Tp, HC);
 
     // ---- rotations: picture rows (0, nc, y - (h-1)/2, x - (w-1)/2), prompt rows (0, i, 0, 0) ----
-    std::vector<float> ids((size_t)N * 4, 0.0f), idt((size_t)Tp * 4, 0.0f), P, Q, Pt, Qt;
-    for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
-        float *p = &ids[((size_t)y * gw + x) * 4];
-        p[1] = (float)nc; p[2] = y - (gh - 1) / 2.0f; p[3] = x - (gw - 1) / 2.0f;
-    }
-    for (int i = 0; i < Tp; i++) { ids[((size_t)Ni + i) * 4 + 1] = (float)i; idt[(size_t)i * 4 + 1] = (float)i; }
-    rope(ids, N, P, Q); rope(idt, Tp, Pt, Qt);
-    cl_mem bP = buf(P.size() * 4, P.data()), bQ = buf(Q.size() * 4, Q.data());
+    auto ropeFor = [&](int ncx, cl_mem &bP, cl_mem &bQ) {
+        std::vector<float> ids((size_t)N * 4, 0.0f), P, Q;
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+            float *p = &ids[((size_t)y * gw + x) * 4];
+            p[1] = (float)ncx; p[2] = y - (gh - 1) / 2.0f; p[3] = x - (gw - 1) / 2.0f;
+        }
+        for (int i = 0; i < Tp; i++) ids[((size_t)Ni + i) * 4 + 1] = (float)i;
+        rope(ids, N, P, Q);
+        bP = buf(P.size() * 4, P.data()); bQ = buf(Q.size() * 4, Q.data());
+    };
+    cl_mem bP, bQ, bPn = nullptr, bQn = nullptr;
+    ropeFor(nc, bP, bQ);
+    if (guided) ropeFor(ncn, bPn, bQn);
+    std::vector<float> idt((size_t)Tp * 4, 0.0f), Pt, Qt;
+    for (int i = 0; i < Tp; i++) idt[(size_t)i * 4 + 1] = (float)i;
+    rope(idt, Tp, Pt, Qt);
     cl_mem bPt = buf(Pt.size() * 4, Pt.data()), bQt = buf(Qt.size() * 4, Qt.data());
 
     // ---- buffers ----
-    cl_mem res = buf((size_t)N * Dm * 4), resT = buf((size_t)Tp * Dm * 4);
+    cl_mem res = buf((size_t)N * Dm * 4), resT = buf((size_t)Tp * Dm * 4), resTn = guided ? buf((size_t)Tp * Dm * 4) : nullptr;
     cl_mem QKV = img(N, 3 * Dm / 8), O = img(N, Dm / 8), Hh = img(N, F / 8), Yout = img(N, 128 / 8);
     cl_mem bTemb = buf(256 * 4), bT1 = buf(Dm * 4), bE = buf(Dm * 4), bMod = buf(6 * Dm * 4), bHm = buf(2 * Dm * 4);
     cl_mem mAll = buf((size_t)NB * 6 * Dm * 4), mHead = buf(2 * Dm * 4);
@@ -100,9 +112,8 @@ static int run(const std::string &R, int loops) {
     };
 
     // ---- the prompt's own 2 blocks, once per picture (norm weight only: sc = n - 1, gates 1) ----
-    {
+    auto promptRows = [&](std::vector<float> ctx, int nc, cl_mem resT) {
         auto a = std::chrono::steady_clock::now();
-        auto ctx = rdf(R + "/ctx.f32");
         ctx.resize((size_t)Tp * CTXD, 0.0f);
         cl_mem Xc = toX(ctx, Tp, CTXD);
         linear(3, "tproj", Xc, "tproj", Tp, Dm, CTXD, resT);
@@ -122,7 +133,10 @@ static int run(const std::string &R, int loops) {
         }
         clReleaseMemObject(Xc);
         printf("prompt blocks %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
-    }
+    };
+    promptRows(rdf(R + "/ctx.f32"), nc, resT);
+    if (guided) promptRows(rdf(R + "/nctx.f32"), ncn, resTn);
+    cl_mem useT = resT, useP = bP, useQ = bQ; int useNc = nc;   // which prompt the step runs on
 
     auto readRows = [&](cl_mem im, int n, int C) {   // X-layout image -> rows (n x C)
         std::vector<h16> y((size_t)n * C);
@@ -145,15 +159,15 @@ static int run(const std::string &R, int loops) {
         linear(3, "vin", Xin, "vin", N, Dm, VIN, res, nullptr, 0, Ni);
         {   // the prompt rows, fresh from the prompt blocks every step: resT (c4 * Tp + t) -> res (c4 * N + Ni + t)
             size_t so[3] = {0, 0, 0}, dor[3] = {(size_t)Ni * 16, 0, 0}, reg[3] = {(size_t)Tp * 16, (size_t)Dm / 4, 1};
-            CK(clEnqueueCopyBufferRect(q, resT, res, so, dor, reg, (size_t)Tp * 16, 0, (size_t)N * 16, 0, 0, 0, 0));
+            CK(clEnqueueCopyBufferRect(q, useT, res, so, dor, reg, (size_t)Tp * 16, 0, (size_t)N * 16, 0, 0, 0, 0));
         }
         for (int b = 0; b < NB; b++) {
             const std::string p = "b" + std::to_string(b) + ".";
             streamer.use(b, NB);
             auto &m = mods[b];
             normLinear(0, "qkv", res, m[0], m[1], p + "qkv", N, 3 * Dm, Dm, QKV);
-            attnPrep(QKV, N, 0, N, 0, Dm / 8, 2 * Dm / 8, w(p + "qn"), w(p + "kn"), bP, bQ);
-            attnCore(N, O, Ni + nc);
+            attnPrep(QKV, N, 0, N, 0, Dm / 8, 2 * Dm / 8, w(p + "qn"), w(p + "kn"), useP, useQ);
+            attnCore(N, O, Ni + useNc);
             linear(2, "o", O, p + "o", N, Dm, Dm, res, m[2]);
             normLinear(4, "mlp_in", res, m[3], m[4], p + "mlp_in", N, 2 * F, Dm, Hh);
             linear(2, "down", Hh, p + "down", N, Dm, F, res, m[5]);
@@ -167,9 +181,16 @@ static int run(const std::string &R, int loops) {
     if (getenv("DRAW")) {
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); },
-                       nullptr, nullptr, &total))
-            return 1;
+        auto dir = [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useT = resTn; useP = bPn; useQ = bQn; useNc = ncn;
+            v = dir(x, s);
+            useT = resT; useP = bP; useQ = bQ; useNc = nc;
+            return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, x.size(), f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());
