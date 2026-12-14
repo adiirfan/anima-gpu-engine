@@ -99,19 +99,37 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
     };
 
     // ---- graph 1: the prompt's keys / values (once per picture) ----
-    vk::Graph gctx; G = &gctx;
+    auto recordCtx = [&](Buf &X, std::vector<Buf> &CKs, std::vector<Buf> &CVs) {
     for (int i = 0; i < NB; i++) {
         const std::string b = std::to_string(i) + ".", kv = b + "ca_kv";
         if (LoraTab *L = loraFor(kv)) {   // its LoRA (an fp16 table): x A^T from the prompt, joined as for the 8-bit ones
-            loraIn = LoraIn{2, R(Xc), {}, {}, {}, CTXD, CTXD, LK, 1e-6f, false};
+            loraIn = LoraIn{2, R(X), {}, {}, {}, CTXD, CTXD, LK, 1e-6f, false};
             loraA(*L, kv, LK);
             loraGrow(loraS, (size_t)pad64(LK) * 2 * Dm * 2);
-            mulh(0, "gemm ctx", 0, R(Xc), R(wh(kv)), R(loraS), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
+            mulh(0, "gemm ctx", 0, R(X), R(wh(kv)), R(loraS), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
             loraB(*L, 0, R(dummy), R(dummy), LK, 2 * Dm, 2 * Dm);
             loraEnd(R(loraS), R(loraL), R(KVc), LK, 2 * Dm, 2 * Dm, 0);
-        } else mulh(0, "gemm ctx", 0, R(Xc), R(wh(kv)), R(KVc), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
-        prep(R(KVc), 2 * Dm, 0, R(wf(b + "ca_kn")), R(bP), R(bQ), R(CK[i]), LK, LK, HEADS, true, false, 1.0f, "prep ck");
-        prep(R(KVc), 2 * Dm, Dm, R(dummy), R(bP), R(bQ), R(CV[i]), LK, LK, HEADS, false, false, 1.0f, "prep cv");
+        } else mulh(0, "gemm ctx", 0, R(X), R(wh(kv)), R(KVc), R(dummy), LK, 2 * Dm, CTXD, CTXD, CTXD, 2 * Dm);
+        prep(R(KVc), 2 * Dm, 0, R(wf(b + "ca_kn")), R(bP), R(bQ), R(CKs[i]), LK, LK, HEADS, true, false, 1.0f, "prep ck");
+        prep(R(KVc), 2 * Dm, Dm, R(dummy), R(bP), R(bQ), R(CVs[i]), LK, LK, HEADS, false, false, 1.0f, "prep cv");
+    }
+    };
+    vk::Graph gctx; G = &gctx;
+    recordCtx(Xc, CK, CV);
+    // guidance: the negative prompt's keys / values in their own tables, and a second step graph that reads them
+    const bool guided = drawGuidance() > 1.0f && exists("nctx.f32");
+    std::vector<Buf> NK, NV;
+    Buf Xn;
+    vk::Graph gnctx;
+    if (guided) {
+        auto nv = rdf(Rd + "/nctx.f32");
+        if (nv.size() != (size_t)LK * CTXD) { fprintf(stderr, "nctx.f32 must hold %d x %d numbers\n", LK, CTXD); return 1; }
+        Xn = vk::buf((size_t)LK * CTXD * 2);
+        putH(Xn, nv.data(), nv.size());
+        NK.resize(NB); NV.resize(NB);
+        for (int i = 0; i < NB; i++) { NK[i] = vk::buf((size_t)HEADS * LK * 128 * 2); NV[i] = vk::buf((size_t)HEADS * LK * 128 * 2); }
+        G = &gnctx;
+        recordCtx(Xn, NK, NV);
     }
     // ---- graph 2: modulation (whenever the noise level changes) ----
     vk::Graph gmod; G = &gmod;
@@ -127,7 +145,7 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
     gemv(wh("fmod2"), R(hid), R(lora, 0, 2 * Dm * 4), R(fmod), 2 * Dm, 256, 0);
     // ---- graph 3: one step ----
     const bool check = !getenv("DRAW");
-    vk::Graph gstep; G = &gstep;
+    auto recordStep = [&](std::vector<Buf> &CKs, std::vector<Buf> &CVs) {
     mulh(3, "gemm embed", 0, R(Xp), R(wh("x_embedder")), R(dummy), R(res), N, Dm, 72, 72, 72, Dm);
     for (int i = 0; i < NB; i++) {
         const std::string b = std::to_string(i) + ".";
@@ -148,9 +166,9 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
         rotLn(b + "ca_q", R(res), sh(m1), sc(m1), Dm, N);
         mulq(0, "q", b + "ca_q", R(Qc), R(dummy), R(dummy), N);
         prep(R(Qc), Dm, 0, R(wf(b + "ca_qn")), R(bP), R(bQ), R(Qh), N, N, HEADS, true, false, qscale, "prep q");
-        mula("qk cross", 0, R(Qh), R(CK[i]), R(S), N, LK, 128, 128, 128, LK, N * 128, LK * 128, N * LK, HEADS);
+        mula("qk cross", 0, R(Qh), R(CKs[i]), R(S), N, LK, 128, 128, 128, LK, N * 128, LK * 128, N * LK, HEADS);
         softmax(R(S), N, LK, LK, cbias, HEADS);
-        mula("pv cross", 1, R(S), R(CV[i]), R(O), N, 128, LK, LK, 128, Dm, N * LK, LK * 128, 128, HEADS);
+        mula("pv cross", 1, R(S), R(CVs[i]), R(O), N, 128, LK, LK, 128, Dm, N * LK, LK * 128, 128, HEADS);
         rotX(b + "ca_o", R(O), Dm, Dm, N);
         mulq(2, "out", b + "ca_o", R(dummy), R(res), gt(m1), N);
         // MLP
@@ -162,6 +180,11 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
     }
     lnmod(R(res), R(fmod, 0, Dm * 4), R(fmod, Dm * 4, Dm * 4), R(Xa), N, Dm);
     mulh(0, "gemm final", 0, R(Xa), R(wh("final_linear")), R(Yout), R(dummy), N, 64, Dm, Dm, Dm, 64);
+    };
+    vk::Graph gstep; G = &gstep;
+    recordStep(CK, CV);
+    vk::Graph gnstep;
+    if (guided) { G = &gnstep; recordStep(NK, NV); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step, %d heads per attention pass\n",
@@ -181,6 +204,7 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
     {
         auto a = std::chrono::steady_clock::now();
         gctx.run();
+        if (guided) gnctx.run();
         printf("prompt keys: %.2f s (with recording)\n", secsSince(a));
     }
     std::vector<std::pair<std::string, double>> times;
@@ -197,7 +221,8 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
         std::vector<float> x((size_t)N * 64);
         for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) x[(size_t)n * 64 + k] = patches[(size_t)n * 68 + k] * sg[0];
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+        vk::Graph *run = &gstep;
+        auto dir = [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
                 sigma = s0;
                 for (int k = 0; k < Dm / 2; k++) {
                     const float e = expf(-logf(10000.0f) * k / (Dm / 2)), a = s0 * e;
@@ -206,13 +231,18 @@ static int run(const std::string &Rd, int loops, int PW, int PH) {
                 for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
                 putPatches();
                 setMod();
-                gstep.run(&times);
+                run->run(&times);
                 auto y = readH(Yout, (size_t)N * 64);
                 for (int n = 0; n < N; n++) for (int Cc = 0; Cc < 16; Cc++) for (int pp = 0; pp < 4; pp++)
                     v[(size_t)n * 64 + Cc * 4 + pp] = y[(size_t)n * 64 + pp * 16 + Cc];
                 return true;
-            }, nullptr, nullptr, &total))
-            return 1;
+            };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+            run = &gnstep; const bool ok = dir(x, s0, v); run = &gstep; return ok;
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
         wrf(Rd + "/draw.f32", patches.data(), patches.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());

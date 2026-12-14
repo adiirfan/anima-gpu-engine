@@ -15,6 +15,15 @@
 #include <vector>
 #include "sampling.h"
 
+// Guidance (GUIDANCE=<g>, used when above 1): a model that can run on its negative prompt sets drawNeg to that run
+// (same arguments as a step, the direction into the last one). Every step then also runs the negative prompt and the
+// direction becomes u + g (c - u), ComfyUI's cfg; at 1 nothing else runs, as there.
+static std::function<bool(const std::vector<float> &, float, std::vector<float> &)> drawNeg;
+static float drawGuidance() {
+    const char *g = getenv("GUIDANCE");
+    return g && *g ? (float)atof(g) : 1.0f;
+}
+
 // The sampler the app asked for, or [own].
 static int drawSampler(int own) {
     const char *s = getenv("SAMPLER");
@@ -44,13 +53,23 @@ static bool drawSteps(std::vector<float> &x, const std::vector<float> &sg, int o
     else h.noise = [&](std::vector<float> &n) { for (auto &v : n) v = nd(rng); };
     h.hold = std::move(hold);
     auto t0 = std::chrono::steady_clock::now();
+    const float g = drawGuidance();
+    const bool guided = g > 1.0f && drawNeg;
+    if (g > 1.0f && !drawNeg) fprintf(stderr, "GUIDANCE %.2f: this model has no negative run, drawing without\n", g);
+    std::vector<float> u;
     h.eval = [&](const std::vector<float> &at, double s, int, std::vector<float> &v) {
+        bool ok;
         if constexpr (std::is_invocable_v<F &, const std::vector<float> &, float, std::vector<float> &>)
-            return step(at, (float)s, v);
+            ok = step(at, (float)s, v);
         else {
             v = step(at, (float)s);
-            return v.size() == at.size();
+            ok = v.size() == at.size();
         }
+        if (!ok || !guided) return ok;
+        u.assign(at.size(), 0.0f);
+        if (!drawNeg(at, (float)s, u) || u.size() != v.size()) return false;
+        for (size_t i = 0; i < v.size(); i++) v[i] = u[i] + g * (v[i] - u[i]);
+        return true;
     };
     h.progress = [&](int i, int) {
         const auto now = std::chrono::steady_clock::now();

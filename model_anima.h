@@ -79,6 +79,21 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
         linear(0, "gemm ctx", Xc, b + "ca_kv", LK, 2 * Dm, CTXD, KVc);   // with its LoRA, when there is one
         ckv[i] = crossKV(KVc, LK, 0, Dm / 8, w(b + "ca_kn"));
     }
+    // guidance: the negative prompt's keys / values too (nctx.f32, same size as ctx.f32), for drawSteps' negative run
+    std::vector<CrossKV> nkv;
+    if (drawGuidance() > 1.0f && exists("nctx.f32")) {
+        auto nv = rdf(R + "/nctx.f32");
+        if (nv.size() != (size_t)LK * CTXD) { fprintf(stderr, "nctx.f32 must hold %d x %d numbers\n", LK, CTXD); return 1; }
+        cl_mem Xn = toX(nv, LK, CTXD);
+        nkv.resize(NB);
+        for (int i = 0; i < NB; i++) {
+            std::string b = blk(i);
+            linear(0, "gemm ctx", Xn, b + "ca_kv", LK, 2 * Dm, CTXD, KVc);
+            nkv[i] = crossKV(KVc, LK, 0, Dm / 8, w(b + "ca_kn"));
+        }
+        CK(clFinish(q)); clReleaseMemObject(Xn);
+    }
+    const std::vector<CrossKV> *useKV = &ckv;
     if (STREAM) {   // low-memory mode: the prompt's key/value tables are used only here (~235 MB fp16): give them back
         CK(clFinish(q));
         for (int i = 0; i < NB; i++) {
@@ -122,7 +137,7 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
             selfAttn(QKV, N, 0, Dm / 8, 2 * Dm / 8, w(b + "sa_qn"), w(b + "sa_kn"), bP, bQ, O, PW / 16, i);
             linear(2, "out", O, b + "sa_o", N, Dm, Dm, res, mg[i * 3]);
             normLinear(0, "q", res, msh[i * 3 + 1], msc[i * 3 + 1], b + "ca_q", N, Dm, Dm, QKV);
-            crossAttn(QKV, N, 0, w(b + "ca_qn"), ckv[i], cbias, O);
+            crossAttn(QKV, N, 0, w(b + "ca_qn"), (*useKV)[i], cbias, O);
             linear(2, "out", O, b + "ca_o", N, Dm, Dm, res, mg[i * 3 + 1]);
             normLinear(1, "mlp1", res, msh[i * 3 + 2], msc[i * 3 + 2], b + "l1", N, 4 * Dm, Dm, H);
             linear(2, "mlp2", H, b + "l2", N, Dm, 4 * Dm, res, mg[i * 3 + 2]);
@@ -168,7 +183,7 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
         std::vector<float> x((size_t)N * 64);
         for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) x[(size_t)n * 64 + k] = patches[(size_t)n * 68 + k] * sg[0];
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+        auto dir = [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
                 if (cool) for (int k = 0; k < 600; k++) {
                     FILE *tf = fopen("/sys/class/thermal/thermal_zone31/temp", "r"); int t = 0;
                     if (tf) { if (fscanf(tf, "%d", &t) != 1) t = 0; fclose(tf); }
@@ -190,8 +205,13 @@ static int run(const std::string &weights, const std::string &R, int loops, int 
                     v[(size_t)n * 64 + C * 4 + pp] = (float)y[((size_t)k8 * N + n) * 8 + j];
                 }
                 return true;
-            }, nullptr, nullptr, &total))
-            return 1;
+            };
+        if (!nkv.empty()) drawNeg = [&](const std::vector<float> &x, float s0, std::vector<float> &v) {
+            useKV = &nkv; const bool ok = dir(x, s0, v); useKV = &ckv; return ok;
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         for (int n = 0; n < N; n++) for (int k = 0; k < 64; k++) patches[(size_t)n * 68 + k] = x[(size_t)n * 64 + k];
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(patches.data(), 4, patches.size(), f); fclose(f);
