@@ -18,6 +18,13 @@ static int run(const std::string &R, int loops) {
     }
     if (!Ni) { fprintf(stderr, "%s/info.txt missing or bad\n", R.c_str()); return 1; }
     const int N = Ni + Lt + Lp, Lv = Ni + Lt;
+    // guidance: the negative prompt's reader rows (nctx.f32, its own length Ltn) in their own input image; the app
+    // makes the rows (and their positions) long enough for the longer prompt, each pass hides the rows past its own
+    const bool guided = drawGuidance() > 1.0f && access((R + "/nctx.f32").c_str(), R_OK) == 0;
+    std::vector<float> nctxv;
+    if (guided) nctxv = rdf(R + "/nctx.f32");
+    const int Ltn = (int)(nctxv.size() / CTXD), Lvn = Ni + Ltn;
+    if (Lvn > N) { fprintf(stderr, "nctx.f32: %d rows do not fit the %d prompt rows\n", Ltn, N - Ni); return 1; }
     ops::init(NHEADS, Dm, N, F);
     printf("%dx%d: %d picture + %d prompt + %d padding tokens, attention %d heads at a time\n", PW, PH, Ni, Lt, Lp, HC);
 
@@ -27,7 +34,14 @@ static int run(const std::string &R, int loops) {
     std::vector<float> ia((size_t)N * 128, 0.0f), ca((size_t)N * CTXD, 0.0f);
     std::copy(imgv.begin(), imgv.end(), ia.begin());
     std::copy(ctxv.begin(), ctxv.end(), ca.begin() + (size_t)Ni * CTXD);
-    cl_mem Ximg = toX(ia, N, 128), Xctx = toX(ca, N, CTXD);
+    cl_mem Ximg = toX(ia, N, 128), Xctx = toX(ca, N, CTXD), Xctxn = nullptr;
+    if (guided) {
+        std::fill(ca.begin(), ca.end(), 0.0f);
+        std::copy(nctxv.begin(), nctxv.end(), ca.begin() + (size_t)Ni * CTXD);
+        Xctxn = toX(ca, N, CTXD);
+    }
+    ca.clear(); ca.shrink_to_fit();
+    cl_mem useX = Xctx; int useLv = Lv;   // which prompt the step runs on
     cl_mem bP = buf(Pt.size() * 4, Pt.data()), bQ = buf(Qt.size() * 4, Qt.data());
     float sigma = 0.0f;
     { auto s = rdf(R + "/sigma.f32"); sigma = s[0]; }
@@ -89,7 +103,7 @@ static int run(const std::string &R, int loops) {
 
         CK(clEnqueueFillBuffer(q, res, &zero, 4, 0, (size_t)N * Dm * 4, 0, 0, 0));
         linear(3, "img_in", Ximg, "img_in", N, Dm, 128, res, nullptr, 0, Ni);
-        linear(3, "txt_in", Xctx, "txt_in", N, Dm, CTXD, res, nullptr, Ni, Lv);
+        linear(3, "txt_in", useX, "txt_in", N, Dm, CTXD, res, nullptr, Ni, useLv);
         if (chk) statR("embedded");
         for (int i = 0; i < ND; i++) {
             // streamed (STREAM=1): the loader renamed the blocks "b<k>." (rt.h), two of them in memory at a time
@@ -100,7 +114,7 @@ static int run(const std::string &R, int loops) {
             attnPrep(QKV, N, 0, Ni, 0, Dm / 8, 2 * Dm / 8, w(b + "img_qn"), w(b + "img_kn"), bP, bQ);
             attnPrep(QKV, N, Ni, N, 0, Dm / 8, 2 * Dm / 8, w(b + "txt_qn"), w(b + "txt_kn"), bP, bQ);
             if (chk && i == 0) statI("qkv", QKV, 3 * Dm / 8);
-            attnCore(N, O, Lv);
+            attnCore(N, O, useLv);
             if (chk && i == 0) statI("attention", O, Dm / 8);
             linear(2, "proj", O, b + "img_proj", N, Dm, Dm, res, iG1, 0, Ni);
             linear(2, "proj", O, b + "txt_proj", N, Dm, Dm, res, tG1, Ni, N);
@@ -125,7 +139,7 @@ static int run(const std::string &R, int loops) {
                 gemmq(4, "mlp_in", b + "mlp_in", N, 2 * F, Dm, Hh, nullptr);
             }
             attnPrep(QKV, N, 0, N, 0, Dm / 8, 2 * Dm / 8, w(b + "qn"), w(b + "kn"), bP, bQ);
-            attnCore(N, O, Lv);
+            attnCore(N, O, useLv);
             linear(2, "out_a", O, b + "out_a", N, Dm, Dm, res, sG);
             linear(2, "out_m", Hh, b + "out_m", N, Dm, F, res, sG);
             if (chk && j == 0) check("single 0", "x_single0");
@@ -155,7 +169,7 @@ static int run(const std::string &R, int loops) {
         const size_t Ld = Ni - Lr;   // rows being drawn
         double total = 0;
         if (sg[0] != 1.0f) for (size_t k = 0; k < Ld * 128; k++) x[k] *= sg[0];   // the noise, not the picture to edit
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+        auto dir = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
                 sigma = s;
                 std::copy(x.begin(), x.end(), ia.begin());
                 clReleaseMemObject(Ximg); Ximg = toX(ia, N, 128);
@@ -168,7 +182,14 @@ static int run(const std::string &R, int loops) {
                 for (int k8 = 0; k8 < 16; k8++) for (size_t n = 0; n < Ld; n++) for (int j = 0; j < 8; j++)
                     v[n * 128 + k8 * 8 + j] = (float)y[((size_t)k8 * N + n) * 8 + j];
                 return true;
-            }, nullptr, [&](std::vector<float> &x) { std::copy(ref.begin(), ref.end(), x.begin() + Ld * 128); }, &total)) return 1;
+            };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useX = Xctxn; useLv = Lvn; const bool ok = dir(x, s, v); useX = Xctx; useLv = Lv; return ok;
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr,
+                                    [&](std::vector<float> &x) { std::copy(ref.begin(), ref.end(), x.begin() + Ld * 128); }, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, Ld * 128, f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());
