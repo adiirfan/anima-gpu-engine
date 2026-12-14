@@ -1,8 +1,12 @@
 #version 450
-// RES[n][k] += A[n][k] / rms(A[n]) * W[k] (Fibo: every layer's output is RMS-normed, scaled and added; eps 1e-6).
+// RES[n][k] += A[n][k] / rms(A[n]) * W[k] (Fibo: every layer's output is RMS-normed, scaled and added; eps EPS:
+// 1e-6, or 1e-5 in rmsadd5, which build.sh makes for Ideogram).
 // A fp16 rows (row stride ld), RES fp32 [n][D]; one work group of 64 per row.
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifndef EPS
+#define EPS 1e-6
+#endif
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer AB { f16vec4 A[]; };
 layout(std430, binding = 1) buffer RB { vec4 RES[]; };
@@ -16,6 +20,6 @@ void main() {
     for (uint c = l; c < D4; c += 64) { const vec4 v = vec4(A[a0 + c]); s += dot(v, v); }
     red[l] = s; barrier();
     for (uint w = 32; w > 0; w >>= 1) { if (l < w) red[l] += red[l + w]; barrier(); }
-    const float r = inversesqrt(red[0] / float(p.D) + 1e-6);
+    const float r = inversesqrt(red[0] / float(p.D) + EPS);
     for (uint c = l; c < D4; c += 64) RES[r0 + c] += vec4(A[a0 + c]) * r * W[c];
 }

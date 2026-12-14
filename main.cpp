@@ -12,6 +12,7 @@
 #include "model_fibo.h"
 #include "model_vaeenc.h"
 #include "model_krea.h"
+#include "model_ideogram.h"
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);   // each line reaches the app as soon as it is printed (a pipe is block-buffered otherwise)
@@ -81,6 +82,7 @@ int main(int argc, char **argv) {
     if (model == "fibo") return fibo::run(R, loops);
     if (model == "vaeenc") return vaeenc::run(R, loops);
     if (model == "krea") return krea::run(R, loops);
+    if (model == "ideogram") return ideogram::run(R, loops);
     fprintf(stderr, "no wiring for model %s\n", model.c_str());
     return 1;
 }

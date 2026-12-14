@@ -10,7 +10,9 @@
 
 namespace ops {
 
-static const int HD = 128;                  // channels per attention head (every supported model)
+static int HD = 128;                        // channels per attention head: 128, or 256 (Ideogram); set before init
+static float QKEPS = 1e-6f;                 // the q / k norms' epsilon (Ideogram: 1e-5); set before init
+static float RAEPS = 1e-6f;                 // the after-layer norms' epsilon (rmsAdd; Ideogram: 1e-5); set before init
 static int HEADS = 16, D = 2048;            // the model's heads and width (set by the model)
 static int MAXN = 1024, MAXK = 8192;        // largest token count / multiply input the work buffers are sized for
 
@@ -160,6 +162,9 @@ static cl_mem Xa, Qo, Ko, Vo, Ko2, Vo2, S, Pr;
 static int HC = 16;   // self-attention heads per pass, so the score table stays under ~64 MB
 static void init(int heads, int width, int maxTokens, int maxK) {
     HEADS = heads; D = width; MAXN = maxTokens; MAXK = maxK;
+    if (HD != 128 || QKEPS != 1e-6f || RAEPS != 1e-6f) {
+        char h[96]; snprintf(h, sizeof h, " -DHD=%d -DQKEPS=%.9gf -DRAEPS=%.9gf", HD, QKEPS, RAEPS); KHEAD = h;
+    }
     char o[256];
     if (!getenv("LCFG") && !getenv("CFG") && getenv("TUNEFILE")) tune(KSRC, getenv("TUNEFILE"));
     GELUP = LOCALGEMM && (getenv("GELU_PASS") ? atoi(getenv("GELU_PASS")) != 0 : KEXTRA.find("HSUM=4") != std::string::npos);
@@ -257,8 +262,8 @@ static void init(int heads, int width, int maxTokens, int maxK) {
     const int N = MAXN;
     Xa = img(N, MAXK / 8);
     Qo = img(N, D / 8);
-    Ko = img(N / 4, HEADS * 64); Vo = img(HEADS * 32, N / 2);
-    if (TODO) { Ko2 = img(N / 16, HEADS * 64); Vo2 = img(HEADS * 32, N / 8); }
+    Ko = img(N / 4, HEADS * HD / 2); Vo = img(HEADS * HD / 4, N / 2);
+    if (TODO) { Ko2 = img(N / 16, HEADS * HD / 2); Vo2 = img(HEADS * HD / 4, N / 8); }
     // heads per pass: the largest divisor of HEADS whose score table fits ATTNMB (default 64 MB)
     const size_t cap = (size_t)(getenv("ATTNMB") ? atoi(getenv("ATTNMB")) : 64) << 20;
     HC = 1;
@@ -395,6 +400,11 @@ static void a16(int epi, const char *tag, const std::string &wn, int N, int M, i
 // table of their ranks side by side, padded to what the multiply kernels take; rows no entry reaches stay zero.
 struct LoraTab { cl_mem A, B; int r, M, K; };   // A: r x K, B: M x r (fp16, in the layout the multiply reads)
 static std::map<std::string, LoraTab> LT;
+// LoRA entries a model applies itself on the processor (LHOSTSUF: names ending so; Ideogram's time-step layers ".mod",
+// run as a small multiply outside the tables): kept as read, up already times its strength
+struct HostLora { int row, rank, rows, k; std::vector<float> down, up; };
+static std::map<std::string, std::vector<HostLora>> LHOST;
+static std::string LHOSTSUF;
 static cl_mem loraS = nullptr; static int loraSH = 0;   // the table's own output, before its activation (epi 0 / 1 / 4)
 static cl_mem loraT = nullptr, loraL = nullptr; static int loraTH = 0, loraLH = 0;   // x A^T, and loraT B^T
 static cl_mem loraOnes = nullptr; static int loraOnesM = 0;   // a gate of ones (epi 3)
@@ -436,9 +446,14 @@ static void loraLoad(const char *path) {
         e.up.resize((size_t)e.rows * e.rank);
         if (fread(e.up.data(), 1, e.up.size() * 4, f) != e.up.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
         if (streamName) nm = streamName(nm);   // the file's own names for its blocks (rt.h loadGGUF)
+        if (!LHOSTSUF.empty() && nm.size() > LHOSTSUF.size() && nm.compare(nm.size() - LHOSTSUF.size(), LHOSTSUF.size(), LHOSTSUF) == 0) {
+            LHOST[nm].push_back(HostLora{e.row, e.rank, e.rows, e.k, std::move(e.down), std::move(e.up)});
+            continue;
+        }
         byName[nm].push_back(std::move(e));
     }
     fclose(f);
+    if (byName.empty()) { printf("LoRA: no tables (%zu applied on the processor)\n", LHOST.size()); return; }
     // the rank is the "lora a" multiply's output count and an image of r / 8 texels: whole work groups and texels
     const int u = LOCALGEMM ? GG : TM, pad = u ? std::lcm(8, 4 * u) : 0;
     size_t bytes = 0; int maxR = 0;
@@ -689,13 +704,13 @@ static void attnCore(int N, cl_mem O, int lvalid = -1, bool ds = false, int LK =
     int hc = HEADS;
     while (hc > 1 && (size_t)hc * N * LKs * 2 > (64u << 20)) hc /= 2;
     while (hc > 1 && (size_t)hc * LKs > (size_t)HC * MAXN) hc /= 2;   // the score table's width (sized at init)
-    if (FLASH && !ds && !causal && lvalid == LKs) {
+    if (FLASH && HD == 128 && !ds && !causal && lvalid == LKs) {   // the fused kernel is 128-wide only
         arg(kFlash, 0, Qo); arg(kFlash, 1, Ko); arg(kFlash, 2, Vo); arg(kFlash, 3, N); arg(kFlash, 4, O);
         run(kFlash, "flash", (size_t)(N + 63) / 64 * 128, HEADS, 1, 128, 1);
     } else if (PVSM || lvalid < LKs || causal) {   // padding needs the masked blend
         for (int h0 = 0; h0 < HEADS; h0 += hc) {
-            gemm(0, "gemm qk", Qo, Kuse, N, LKs, HD, S, nullptr, hc, 16, 0, 64, LKs / 8, h0, h0, 0);
-            cl_kernel k = kPVsm; int M = HD, xby = LKs / 8, wbx = 32, wby = 0, yby = 16, z = 0;
+            gemm(0, "gemm qk", Qo, Kuse, N, LKs, HD, S, nullptr, hc, HD / 8, 0, HD / 2, LKs / 8, h0, h0, 0);
+            cl_kernel k = kPVsm; int M = HD, xby = LKs / 8, wbx = HD / 4, wby = 0, yby = HD / 8, z = 0;
             arg(k, 0, S); arg(k, 1, Vuse); arg(k, 2, N); arg(k, 3, M); arg(k, 4, LKs);
             arg(k, 5, xby); arg(k, 6, wbx); arg(k, 7, wby); arg(k, 8, yby); arg(k, 9, z); arg(k, 10, h0); arg(k, 11, h0);
             arg(k, 12, O); arg(k, 13, lvalid); arg(k, 14, causal);
@@ -707,9 +722,9 @@ static void attnCore(int N, cl_mem O, int lvalid = -1, bool ds = false, int LK =
         }
     } else {
         for (int h0 = 0; h0 < HEADS; h0 += hc) {
-            gemm(0, "gemm qk", Qo, Kuse, N, LKs, HD, S, nullptr, hc, 16, 0, 64, LKs / 8, h0, h0, 0);
+            gemm(0, "gemm qk", Qo, Kuse, N, LKs, HD, S, nullptr, hc, HD / 8, 0, HD / 2, LKs / 8, h0, h0, 0);
             softmaxRun(S, Pr, N, LKs, hc, zero);
-            gemm(0, "gemm pv", Pr, Vuse, N, HD, LKs, O, nullptr, hc, LKs / 8, 32, 0, 16, 0, h0, h0);
+            gemm(0, "gemm pv", Pr, Vuse, N, HD, LKs, O, nullptr, hc, LKs / 8, HD / 4, 0, HD / 8, 0, h0, h0);
         }
     }
 }
@@ -735,7 +750,7 @@ static void selfAttn(cl_mem QKV, int N, int qr, int kr, int vr, cl_mem qn, cl_me
 // Cross-attention to a fixed prompt: keys / values made once per picture (crossKV), queries every step (crossAttn).
 struct CrossKV { cl_mem K, V; int LK; int valid = -1; };   // valid: keys after it are padding
 static CrossKV crossKV(cl_mem KVin, int LK, int kr, int vr, cl_mem kn) {
-    CrossKV c{img(LK / 4, HEADS * 64), img(HEADS * 32, LK / 2), LK};
+    CrossKV c{img(LK / 4, HEADS * HD / 2), img(HEADS * HD / 4, LK / 2), LK};
     const float qscale = 1.0f / sqrtf((float)HD);
     cl_kernel k = kPrepKV; int qr = 0;
     if (QKF) { rowRms(KVin, LK, kr, D / 8, rkB); arg(k, 13, rkB); arg(k, 14, rkB); }
@@ -758,9 +773,9 @@ static void crossAttn(cl_mem QKV, int N, int qr, cl_mem qn, const CrossKV &c, fl
     arg(p, 0, QKV); arg(p, 1, N); arg(p, 2, qr); arg(p, 3, qn); arg(p, 4, qscale);
     arg(p, 5, qn); arg(p, 6, qn); arg(p, 7, Qo);   // no rope on cross-attention queries
     run(p, "prep q", N, HEADS, 1, 64, 1);
-    gemm(0, "gemm qk", Qo, c.K, N, c.LK, HD, Sc, nullptr, HEADS, 16, 0, 64, c.LK / 8);
+    gemm(0, "gemm qk", Qo, c.K, N, c.LK, HD, Sc, nullptr, HEADS, HD / 8, 0, HD / 2, c.LK / 8);
     softmaxRun(Sc, Pc, N, c.LK, HEADS, bias, c.valid);
-    gemm(0, "gemm pv", Pc, c.V, N, HD, c.LK, O, nullptr, HEADS, c.LK / 8, 32, 0, 16);
+    gemm(0, "gemm pv", Pc, c.V, N, HD, c.LK, O, nullptr, HEADS, c.LK / 8, HD / 4, 0, HD / 8);
 }
 
 }  // namespace ops

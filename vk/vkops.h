@@ -7,6 +7,8 @@
 #include "vkrt.h"
 #include "gen/gemv.spv.h"
 #include "gen/attnprep.spv.h"
+#include "gen/attnprep256.spv.h"
+#include "gen/rmsadd5.spv.h"
 #include "gen/softmax.spv.h"
 #include "gen/lnmod.spv.h"
 #include "gen/copyf.spv.h"
@@ -453,6 +455,11 @@ static void mulh(int epi, const char *tag, int wt, Ref X, Ref W, Ref Y, Ref res,
 // table of their ranks side by side, padded to 8; rows no entry reaches stay zero.
 struct LoraTab { Buf A, B; int r, M, K; };   // A: r x K, B: M x r (fp16, row by row)
 static std::map<std::string, LoraTab> LT;
+// LoRA entries a model applies itself on the processor (LHOSTSUF: names ending so; Ideogram's time-step layers ".mod"):
+// kept as read, up already times its strength
+struct HostLora { int row, rank, rows, k; std::vector<float> down, up; };
+static std::map<std::string, std::vector<HostLora>> LHOST;
+static std::string LHOSTSUF;
 static Buf loraS, loraT, loraL, loraX, loraOnes;
 static std::vector<Buf> loraOld;   // outgrown work buffers: a recorded step may still use them
 static void loraLoad(const char *path) {
@@ -479,6 +486,10 @@ static void loraLoad(const char *path) {
         if (fread(e.down.data(), 1, e.down.size() * 4, f) != e.down.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
         e.up.resize((size_t)e.rows * e.rank);
         if (fread(e.up.data(), 1, e.up.size() * 4, f) != e.up.size() * 4) { fprintf(stderr, "LoRA file %s is cut short\n", path); exit(1); }
+        if (!LHOSTSUF.empty() && nm.size() > LHOSTSUF.size() && nm.compare(nm.size() - LHOSTSUF.size(), LHOSTSUF.size(), LHOSTSUF) == 0) {
+            LHOST[nm].push_back(HostLora{e.row, e.rank, e.rows, e.k, std::move(e.down), std::move(e.up)});
+            continue;
+        }
         byName[nm].push_back(std::move(e));
     }
     fclose(f);
@@ -591,14 +602,23 @@ static void mula(const char *tag, int bt, Ref X, Ref W, Ref Y, int n, int m, int
         G->add(KERN(gemm_hc, 3, sizeof(PCc), {64, 64, SM, SN, KS, (uint32_t)bt, SM * SN * SG}), {X, W, Y}, pc, m / (64 * SN), n / (64 * SM), batch, tag);
     } else mulh(0, tag, bt, X, W, Y, R(dummy), n, m, k, ldx, ldw, ldy, bsx, bsw, bsy, batch);
 }
-// attention inputs for n rows: from fp16 [n][ld] at column col0 into [heads][outN][128] (out already offset to the
+// channels per attention head (128; Ideogram 256), the q / k norms' epsilon and the after-layer norms' (rmsadd): set
+// by a model before recording; each pair has its own build of the shader (build.sh)
+static int HDv = 128;
+static float QKEPSv = 1e-6f, RAEPSv = 1e-6f;
+// attention inputs for n rows: from fp16 [n][ld] at column col0 into [heads][outN][HD] (out already offset to the
 // first row); P / Q offset to the same first row
 // rs: per-row 1 / rms over the whole width (rowrms below) for Wan's whole-width norms; R(dummy) for per-head norms
 static void prep(Ref in, int ld, int col0, Ref w, Ref P, Ref Q, Ref out, int n, int outN, int heads, bool norm, bool rope, float scale,
                  const char *tag, Ref rs = Ref{nullptr}) {
     PCa pc{(uint32_t)n, (uint32_t)ld, (uint32_t)col0, (uint32_t)outN, scale};
     const bool full = rs.b != nullptr;
-    G->add(KERN(attnprep, 6, sizeof(PCa), {norm ? 1u : 0u, rope ? 1u : 0u, full ? 1u : 0u}), {in, w, P, Q, out, full ? rs : R(dummy)}, pc, n, heads, 1, tag);
+    const std::vector<uint32_t> sp{norm ? 1u : 0u, rope ? 1u : 0u, full ? 1u : 0u};
+    if (HDv == 256 && QKEPSv == 1e-5f)   // Ideogram's build of the shader
+        G->add(KERN(attnprep256, 6, sizeof(PCa), sp), {in, w, P, Q, out, full ? rs : R(dummy)}, pc, n, heads, 1, tag);
+    else if (HDv == 128 && QKEPSv == 1e-6f)
+        G->add(KERN(attnprep, 6, sizeof(PCa), sp), {in, w, P, Q, out, full ? rs : R(dummy)}, pc, n, heads, 1, tag);
+    else { fprintf(stderr, "no attention-prep shader for %d-wide heads with eps %g\n", HDv, QKEPSv); exit(1); }
 }
 // RS[n] = 1 / rms of K fp16 channels of row n from column col0
 static void rowrms(Ref in, int ld, int col0, int width, Ref RS, int n, float eps = 1e-6f) {
@@ -618,10 +638,11 @@ static void softmax(Ref S, int n, int lk, int kvalid, float bias, int heads, boo
 static void attend(Buf &Qh, Buf &Kh, Buf &Vh, Buf &S, Ref O, int rows, int kvalid, int heads, int hc, int ldo, bool causal = false) {
     for (int h0 = 0; h0 < heads; h0 += hc) {
         const int nh = std::min(hc, heads - h0);
-        const size_t ho = (size_t)h0 * rows * 128 * 2;
-        mula("qk", 0, R(Qh, ho), R(Kh, ho), R(S), rows, rows, 128, 128, 128, rows, rows * 128, rows * 128, rows * rows, nh);
+        const int hd = HDv;
+        const size_t ho = (size_t)h0 * rows * hd * 2;
+        mula("qk", 0, R(Qh, ho), R(Kh, ho), R(S), rows, rows, hd, hd, hd, rows, rows * hd, rows * hd, rows * rows, nh);
         softmax(R(S), rows, rows, kvalid, 0.0f, nh, causal);
-        mula("pv", 1, R(S), R(Vh, ho), Ref{O.b, O.off + (size_t)h0 * 128 * 2, 0}, rows, 128, rows, rows, 128, ldo, rows * rows, rows * 128, 128, nh);
+        mula("pv", 1, R(S), R(Vh, ho), Ref{O.b, O.off + (size_t)h0 * hd * 2, 0}, rows, hd, rows, rows, hd, ldo, rows * rows, rows * hd, hd, nh);
     }
 }
 // heads per attention pass so the score table stays under limitMB
@@ -641,16 +662,18 @@ static void copyf(Ref src, Ref dst, size_t n) {
 // res (fp32 [n][D]) += A (fp16, row stride ld) / rms(A row) * w  (Fibo's post-norm residual)
 static void rmsadd(Ref A, int ld, Ref res, Ref w, int n, int D) {
     struct { uint32_t N, D, ld; } pc{(uint32_t)n, (uint32_t)D, (uint32_t)ld};
-    G->add(KERN(rmsadd, 3, sizeof(pc), {}), {A, res, w}, pc, (uint32_t)n, 1, 1, "rmsadd");
+    if (RAEPSv == 1e-5f) G->add(KERN(rmsadd5, 3, sizeof(pc), {}), {A, res, w}, pc, (uint32_t)n, 1, 1, "rmsadd");
+    else G->add(KERN(rmsadd, 3, sizeof(pc), {}), {A, res, w}, pc, (uint32_t)n, 1, 1, "rmsadd");
 }
 // cross-attention: nq query rows (Qh [heads][nq][128], nq a multiple of 64) over lk key rows (Kh / Vh [heads][lk][128],
 // lk a multiple of 128; keys from kvalid on masked), hc heads a pass through S, into O (fp16 [nq][ldo])
 static void attendX(Buf &Qh, int nq, Buf &Kh, Buf &Vh, int lk, int kvalid, Buf &S, Ref O, int heads, int hc, int ldo) {
     for (int h0 = 0; h0 < heads; h0 += hc) {
         const int nh = std::min(hc, heads - h0);
-        mula("qk", 0, R(Qh, (size_t)h0 * nq * 256), R(Kh, (size_t)h0 * lk * 256), R(S), nq, lk, 128, 128, 128, lk, nq * 128, lk * 128, nq * lk, nh);
+        const int hd = HDv;
+        mula("qk", 0, R(Qh, (size_t)h0 * nq * hd * 2), R(Kh, (size_t)h0 * lk * hd * 2), R(S), nq, lk, hd, hd, hd, lk, nq * hd, lk * hd, nq * lk, nh);
         softmax(R(S), nq, lk, kvalid, 0.0f, nh);
-        mula("pv", 1, R(S), R(Vh, (size_t)h0 * lk * 256), Ref{O.b, O.off + (size_t)h0 * 128 * 2, 0}, nq, 128, lk, lk, 128, ldo, nq * lk, lk * 128, 128, nh);
+        mula("pv", 1, R(S), R(Vh, (size_t)h0 * lk * hd * 2), Ref{O.b, O.off + (size_t)h0 * hd * 2, 0}, nq, hd, lk, lk, hd, ldo, nq * lk, lk * hd, hd, nh);
     }
 }
 // heads blocks of n 32-bit words: dst[h * dstride + i] = src[h * sstride + i] (strides in words)

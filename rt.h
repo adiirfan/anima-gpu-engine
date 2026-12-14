@@ -53,6 +53,7 @@ static std::vector<float> rdf(const std::string &p) {
 }
 
 static std::string KEXTRA;   // options added to every kernel build (e.g. -DNO_IDP=1 on chips without the byte dot product)
+static std::string KHEAD;    // the head-width options (ops::init; empty for 128-wide heads, so those builds stay as they were)
 // KCACHE=<folder>: keep each built program there and load it next run instead of building it again (the chip's
 // compiler takes seconds per run). The file name covers the source, the options, the chip and its driver, so a
 // changed kernel or a driver update builds afresh; a file the driver refuses is simply built again and replaced.
@@ -69,7 +70,7 @@ static std::string kcachePath(const std::string &src, const std::string &opts) {
     return std::string(dir) + name;
 }
 static cl_program build(const std::string &src, const std::string &opts0) {
-    const std::string opts = opts0 + KEXTRA;
+    const std::string opts = opts0 + KEXTRA + KHEAD;
     const std::string cp = kcachePath(src, opts);
     cl_int err;
     if (!cp.empty()) {
