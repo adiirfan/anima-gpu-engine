@@ -55,6 +55,7 @@ static int run(const std::string &Rd, int loops) {
     }
     const int TpM = std::max((T + 7) / 8 * 8, (Tn + 7) / 8 * 8), NA = Ni + Nr + TpM, Na = pad128(NA);
     HDv = HDm; QKEPSv = 1e-5f; RAEPSv = 1e-5f;
+    vk::Graph::Chunk = 4;   // its blocks are heavy: short command buffers, so the phone driver never thinks the chip hung (vkrt.h)
     LHOSTSUF = ".mod";   // LoRAs on the time-step layers: applied in modsFor, not as tables
     const int hc = headsPerPass(HEADS, Na);
     printf("%dx%d %s: %d picture + %d reference rows, prompt %d (rows %d), attention over %d rows, %d heads at a time\n",

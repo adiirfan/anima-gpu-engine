@@ -440,9 +440,12 @@ struct Graph {
         vkUpdateDescriptorSets(C.dev, (uint32_t)w.size(), w.data(), 0, nullptr);
         if (gx && gy && gz) ops.push_back(std::move(o));
     }
-    // The list is recorded as several command buffers of `chunk` dispatches (VKCHUNK, default 48): one buffer for a
-    // whole 2-second step made the phone's driver declare the chip hung (device lost) every few runs. The barrier after
-    // every dispatch also orders work across the buffers, since they go to one queue in order.
+    // The list is recorded as several command buffers of `chunk` dispatches (VKCHUNK, else Chunk, default 48): one
+    // buffer for a whole 2-second step made the phone's driver declare the chip hung (device lost) every few runs. A
+    // model with heavy dispatches sets a smaller Chunk (Ideogram: a 48-dispatch buffer is a whole block, about a second
+    // on the 8 Elite Gen 5 and more once it warms up; guided, it lost the chip at step 9 of 12). The barrier after every
+    // dispatch also orders work across the buffers, since they go to one queue in order.
+    static inline size_t Chunk = 48;
     std::vector<VkCommandBuffer> cbs;
     // Segments (streamed runs): mark() starts a new one at the next dispatch; segCb[i] is segment i's first command
     // buffer (plus the end). A run without marks is one segment.
@@ -451,7 +454,7 @@ struct Graph {
     size_t segs() const { return segCb.size() - 1; }
     void record() {
         prof = getenv("PROF") != nullptr;
-        const size_t chunk = getenv("VKCHUNK") ? (size_t)atoi(getenv("VKCHUNK")) : 48;
+        const size_t chunk = getenv("VKCHUNK") ? (size_t)atoi(getenv("VKCHUNK")) : Chunk;
         if (prof) {
             VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = (uint32_t)ops.size() + 1;
