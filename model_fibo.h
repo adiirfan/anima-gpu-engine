@@ -35,9 +35,19 @@ static int run(const std::string &R, int loops) {
     if (!T) { fprintf(stderr, "%s/info.txt missing or bad\n", R.c_str()); return 1; }
     const int Ni = h * wd, NA = 2 * Ni + G, Tp = (T + 7) / 8 * 8;
     if (Ni % 8 || G % 8) { fprintf(stderr, "row counts must be multiples of 8\n"); return 1; }
+    // guidance: the negative prompt's reader rows (nctx.f32, its own length Tn, read with the same picture) get their
+    // own gist rows (the same G of them, as on the AI chip) and injection keys / values
+    const bool guided = drawGuidance() > 1.0f && access((R + "/nctx.f32").c_str(), R_OK) == 0;
+    int Tn = 0;
+    if (guided) {
+        FILE *f = fopen((R + "/nctx.f32").c_str(), "rb");
+        fseek(f, 0, SEEK_END); Tn = (int)(ftell(f) / 4 / ((long)NBUN * CAP)); fclose(f);
+        if (Tn < 1) { fprintf(stderr, "nctx.f32 holds no prompt rows\n"); return 1; }
+    }
+    const int Tpn = (Tn + 7) / 8 * 8, TpM = std::max(Tp, Tpn);
     if (!getenv("QGS")) QGS = 32;
     BIASES = 1; RMSN = 1;
-    ops::init(NHEADS, Dm, std::max(NA, Tp), F);
+    ops::init(NHEADS, Dm, std::max(NA, TpM), F);
     biasInit();
     printf("%dx%d edit: %d picture + %d edit-picture + %d gist rows, prompt %d (padded %d), attention %d heads at a time\n",
            wd * 16, h * 16, Ni, Ni, G, T, Tp, HC);
@@ -54,9 +64,9 @@ static int run(const std::string &R, int loops) {
     cl_mem bP = buf(P.size() * 4, P.data()), bQ = buf(Q.size() * 4, Q.data());
 
     // ---- buffers ----
-    cl_mem res = buf((size_t)NA * Dm * 4), resG = buf((size_t)G * Dm * 4);
+    cl_mem res = buf((size_t)NA * Dm * 4), resG = buf((size_t)G * Dm * 4), resGn = guided ? buf((size_t)G * Dm * 4) : nullptr;
     cl_mem QKV = img(NA, 3 * Dm / 8), O = img(NA, Dm / 8), A = img(NA, Dm / 8), Hh = img(NA, F / 8), Yout = img(NA, 128 / 8);
-    cl_mem KVb = img(std::max(Tp, G), 2 * Dm / 8);
+    cl_mem KVb = img(std::max(TpM, G), 2 * Dm / 8);
     cl_mem bTs = buf(256 * 4), bT1 = buf(1024 * 4), bTe = buf(256 * 4), bM = buf(4 * Dm * 4), bOs = buf(Dm * 4);
     std::vector<float> zeros(Dm, 0.0f), ones(Dm, 1.0f);
     cl_mem bZero = buf(Dm * 4, zeros.data()), bOnes = buf(Dm * 4, ones.data());
@@ -108,10 +118,11 @@ static int run(const std::string &R, int loops) {
     };
 
     // ---- once per edit: the prompt bundles, the Perceiver's gist rows, the injection blocks' keys / values ----
-    std::vector<CrossKV> ckv(5);
-    {
+    std::vector<CrossKV> ckv(5), nkv(5);
+    auto promptPass = [&](const std::string &file, const int T, cl_mem resG, std::vector<CrossKV> &ckv) {
+        const int Tp = (T + 7) / 8 * 8;
         auto a0 = std::chrono::steady_clock::now();
-        auto ctx = rdf(R + "/ctx.f32");                       // T x (6 x 7680)
+        auto ctx = rdf(R + "/" + file);                       // T x (6 x 7680)
         std::vector<cl_mem> Xb(NBUN);
         for (int k = 0; k < NBUN; k++) {
             std::vector<float> bv((size_t)Tp * CAP, 0.0f);
@@ -167,12 +178,15 @@ static int run(const std::string &R, int loops) {
         clFinish(q);
         for (cl_mem m : Xb) clReleaseMemObject(m);
         printf("prompt, gist and injection keys %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count());
-    }
+    };
+    promptPass("ctx.f32", T, resG, ckv);
+    if (guided) promptPass("nctx.f32", Tn, resGn, nkv);
+    cl_mem useG = resG; std::vector<CrossKV> *useKV = &ckv;   // which prompt the step runs on
     std::vector<cl_mem> cn1(5);
     for (int i = 0; i < 5; i++) cn1[i] = minus1("b" + std::to_string(INJB[i]) + ".cn1");
     auto gistIn = [&]() {   // resG (c4 * G + g) -> res rows 2 Ni + g
         size_t so[3] = {0, 0, 0}, dor[3] = {(size_t)2 * Ni * 16, 0, 0}, reg[3] = {(size_t)G * 16, (size_t)Dm / 4, 1};
-        CK(clEnqueueCopyBufferRect(q, resG, res, so, dor, reg, (size_t)G * 16, 0, (size_t)NA * 16, 0, 0, 0, 0));
+        CK(clEnqueueCopyBufferRect(q, useG, res, so, dor, reg, (size_t)G * 16, 0, (size_t)NA * 16, 0, 0, 0, 0));
     };
     auto readRows = [&](cl_mem im, int n, int C) {
         std::vector<h16> y((size_t)n * C);
@@ -209,7 +223,7 @@ static int run(const std::string &R, int loops) {
             rmsAdd(A, res, m[5], NA, Dm, Ni, NA);
             for (int i = 0; i < 5; i++) if (INJB[i] == b) {
                 normLinear(0, "cq", res, bZero, cn1[i], p + "cq", NA, Dm, Dm, QKV);
-                crossAttn(QKV, NA, 0, w(p + "cqn"), ckv[i], 0.0f, O);
+                crossAttn(QKV, NA, 0, w(p + "cqn"), (*useKV)[i], 0.0f, O);
                 linear(0, "co", O, p + "co", NA, Dm, Dm, A);
                 rmsAdd(A, res, w(p + "cn2"), NA, Dm, 0, NA);
             }
@@ -231,9 +245,16 @@ static int run(const std::string &R, int loops) {
     if (getenv("DRAW")) {
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); },
-                       nullptr, nullptr, &total))
-            return 1;
+        auto dir = [&](const std::vector<float> &x, float s) { clFinish(q); return step(x, s); };
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useG = resGn; useKV = &nkv;
+            v = dir(x, s);
+            useG = resG; useKV = &ckv;
+            return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, dir, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         FILE *f = fopen((R + "/draw.f32").c_str(), "wb");
         fwrite(x.data(), 4, x.size(), f); fclose(f);
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, R.c_str());

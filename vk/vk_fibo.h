@@ -43,7 +43,15 @@ static int run(const std::string &Rd, int loops) {
     if (!T) { fprintf(stderr, "%s/info.txt missing or bad\n", Rd.c_str()); return 1; }
     const int Ni = h * wd, NA = 2 * Ni + Gn, Tp = (T + 7) / 8 * 8, Na = pad128(NA), Lk = pad128(Tp), Gp = pad128(Gn);
     if (Ni % 8 || Gn % 8 || Gn > MAXG) { fprintf(stderr, "row counts must be multiples of 8\n"); return 1; }
-    const int hc = headsPerPass(HEADS, Na), hcx = headsPerPass(HEADS, std::max(Na, Lk));
+    // guidance: the negative prompt's reader rows (nctx.f32, its own length Tn, read with the same picture) get their
+    // own bundles, gist rows (the same Gn of them, as on the AI chip), injection keys / values and graphs
+    const bool guided = drawGuidance() > 1.0f && fexists(Rd + "/nctx.f32");
+    std::vector<float> nctx;
+    if (guided) nctx = rdf(Rd + "/nctx.f32");
+    const int Tn = (int)(nctx.size() / ((size_t)NBUN * CAP)), Tpn = (Tn + 7) / 8 * 8, Lkn = pad128(Tpn);
+    if (guided && !Tn) { fprintf(stderr, "nctx.f32 holds no prompt rows\n"); return 1; }
+    const int TpM = std::max(Tp, Tpn), LkM = std::max(Lk, Lkn);
+    const int hc = headsPerPass(HEADS, Na), hcx = headsPerPass(HEADS, std::max(Na, LkM));
     printf("%dx%d edit: %d picture + %d edit-picture + %d gist rows, prompt %d, attention over %d rows, %d heads at a time\n",
            wd * 16, h * 16, Ni, Ni, Gn, T, Na, hc);
 
@@ -60,17 +68,25 @@ static int run(const std::string &Rd, int loops) {
 
     // ---- work buffers ----
     auto zeroed = [](size_t bytes) { Buf b = vk::buf(bytes); memset(b.map, 0, bytes); return b; };
-    const int NR = std::max(NA, Tp);
-    Buf res = vk::buf((size_t)NA * Dm * 4), resG = vk::buf((size_t)Gn * Dm * 4);
+    const int NR = std::max(NA, TpM);
+    Buf res = vk::buf((size_t)NA * Dm * 4), resG = vk::buf((size_t)Gn * Dm * 4), resGn;
+    if (guided) resGn = vk::buf((size_t)Gn * Dm * 4);
     Buf QKV = vk::buf((size_t)NR * 3 * Dm * 2), O = vk::buf((size_t)std::max(Na, Gp) * Dm * 2), A = vk::buf((size_t)NA * Dm * 2);
     Buf Hh = vk::buf((size_t)NR * F * 2), Yout = vk::buf((size_t)Ni * 128 * 2), Xin = zeroed((size_t)NA * VIN * 2);
-    Buf KVb = vk::buf((size_t)std::max(Tp, Gn) * 2 * Dm * 2);
+    Buf KVb = vk::buf((size_t)std::max(TpM, Gn) * 2 * Dm * 2);
     Buf Qh = zeroed((size_t)HEADS * Na * 128 * 2), Kh = zeroed((size_t)HEADS * Na * 128 * 2), Vh = zeroed((size_t)HEADS * Na * 128 * 2);
     Buf Qg = zeroed((size_t)HEADS * Gp * 128 * 2), Kp = zeroed((size_t)HEADS * Lk * 128 * 2), Vp = zeroed((size_t)HEADS * Lk * 128 * 2);
+    Buf Kpn, Vpn;
+    if (guided) { Kpn = zeroed((size_t)HEADS * Lkn * 128 * 2); Vpn = zeroed((size_t)HEADS * Lkn * 128 * 2); }
     Buf Ks = zeroed((size_t)HEADS * Gp * 128 * 2), Vs = zeroed((size_t)HEADS * Gp * 128 * 2);
     std::vector<Buf> Kc(5), Vc(5);
     for (int i = 0; i < 5; i++) { Kc[i] = zeroed((size_t)HEADS * Lk * 128 * 2); Vc[i] = zeroed((size_t)HEADS * Lk * 128 * 2); }
-    Buf S = vk::buf(std::max(std::max((size_t)hc * Na * Na, (size_t)hcx * Na * Lk), (size_t)hcx * Gp * std::max(Lk, Gp)) * 2);
+    std::vector<Buf> Kcn, Vcn;
+    if (guided) {
+        Kcn.resize(5); Vcn.resize(5);
+        for (int i = 0; i < 5; i++) { Kcn[i] = zeroed((size_t)HEADS * Lkn * 128 * 2); Vcn[i] = zeroed((size_t)HEADS * Lkn * 128 * 2); }
+    }
+    Buf S = vk::buf(std::max(std::max((size_t)hc * Na * Na, (size_t)hcx * Na * LkM), (size_t)hcx * Gp * std::max(LkM, Gp)) * 2);
     scratch(NR, std::max(F, CAP));
     Buf bTs = vk::buf(256 * 4), bT1 = vk::buf(1024 * 4), bTe = vk::buf(256 * 4), bOs = vk::buf(Dm * 4);
     Buf mraw = vk::buf((size_t)NB * 4 * Dm * 4), mAll = vk::buf((size_t)NB * 8 * Dm * 4);
@@ -87,10 +103,9 @@ static int run(const std::string &Rd, int loops) {
     Ref none = R(dummy);
 
     // ---- the prompt bundles (fp16, padded rows zero) ----
-    std::vector<Buf> Xb(NBUN);
-    {
-        auto ctx = rdf(Rd + "/ctx.f32");   // T x (6 x 7680)
-        if (ctx.size() < (size_t)T * NBUN * CAP) { fprintf(stderr, "ctx.f32 needs %d x %d numbers\n", T, NBUN * CAP); return 1; }
+    std::vector<Buf> Xb(NBUN), Xbn;
+    auto bundles = [&](const std::vector<float> &ctx, const int T, std::vector<Buf> &Xb) {   // T x (6 x 7680)
+        const int Tp = (T + 7) / 8 * 8;
         std::vector<float> bv((size_t)Tp * CAP);
         for (int k = 0; k < NBUN; k++) {
             std::fill(bv.begin(), bv.end(), 0.0f);
@@ -100,6 +115,12 @@ static int run(const std::string &Rd, int loops) {
             Xb[k] = vk::buf((size_t)Tp * CAP * 2);
             putH(Xb[k], bv.data(), bv.size());
         }
+    };
+    {
+        auto ctx = rdf(Rd + "/ctx.f32");
+        if (ctx.size() < (size_t)T * NBUN * CAP) { fprintf(stderr, "ctx.f32 needs %d x %d numbers\n", T, NBUN * CAP); return 1; }
+        bundles(ctx, T, Xb);
+        if (guided) { Xbn.resize(NBUN); bundles(nctx, Tn, Xbn); std::vector<float>().swap(nctx); }
     }
     // key / value prep of n rows of KVb ([n][2 Dm]: keys then values) into K / V ([heads][outN][128]), keys normed
     auto kvPrep = [&](const std::string &kn, int n, Buf &K, Buf &V, int outN) {
@@ -108,11 +129,11 @@ static int run(const std::string &Rd, int loops) {
     };
 
     // ---- graph 1: the Perceiver and the injection blocks' prompt keys (once per edit) ----
-    vk::Graph gonce; G = &gonce;
-    {
-        std::vector<Buf> pm;   // the Perceiver's norm scales minus 1: [cn, sn, fn] per layer
-        for (int j = 0; j < 2; j++)
-            for (const char *n : {"cn", "sn", "fn"}) pm.push_back(minus1("p" + std::to_string(j) + "." + n));
+    std::vector<Buf> pm;   // the Perceiver's norm scales minus 1: [cn, sn, fn] per layer
+    for (int j = 0; j < 2; j++)
+        for (const char *n : {"cn", "sn", "fn"}) pm.push_back(minus1("p" + std::to_string(j) + "." + n));
+    auto recordOnce = [&](std::vector<Buf> &Xb, Buf &resG, Buf &Kp, Buf &Vp, std::vector<Buf> &Kc, std::vector<Buf> &Vc, const int T) {
+        const int Tp = (T + 7) / 8 * 8, Lk = pad128(Tp);
         for (int j = 0; j < 2; j++) {
             const std::string p = "p" + std::to_string(j) + ".";
             Buf &cn = pm[j * 3], &sn = pm[j * 3 + 1], &fn = pm[j * 3 + 2];
@@ -145,7 +166,11 @@ static int run(const std::string &Rd, int loops) {
             mulq(0, "ckv", p + "ckv", R(KVb), none, none, Tp);
             kvPrep(p + "ckn", Tp, Kc[i], Vc[i], Lk);
         }
-    }
+    };
+    vk::Graph gonce; G = &gonce;
+    recordOnce(Xb, resG, Kp, Vp, Kc, Vc, T);
+    vk::Graph goncen;
+    if (guided) { G = &goncen; recordOnce(Xbn, resGn, Kpn, Vpn, Kcn, Vcn, Tn); }
 
     // ---- graph 2: the modulations from the noise level ----
     vk::Graph gmod; G = &gmod;
@@ -160,8 +185,8 @@ static int run(const std::string &Rd, int loops) {
     // ---- graph 3: one step ----
     std::vector<Buf> cn1(5);
     for (int i = 0; i < 5; i++) cn1[i] = minus1("b" + std::to_string(INJB[i]) + ".cn1");
-    vk::Graph gstep; G = &gstep;
     const size_t rowD4 = (size_t)Dm * 4, rowD2 = (size_t)Dm * 2;
+    auto recordStep = [&](Buf &resG, std::vector<Buf> &Kc, std::vector<Buf> &Vc, const int T, const int Lk) {
     auto gistIn = [&]() { copyf(R(resG), R(res, (size_t)2 * Ni * rowD4), (size_t)Gn * Dm); };
     rotX("x_in", R(Xin), VIN, VIN, 2 * Ni);
     mulq(3, "x_in", "x_in", none, R(res), none, 2 * Ni);
@@ -203,6 +228,11 @@ static int run(const std::string &Rd, int loops) {
     }
     rotLn("out", R(res), R(zero), R(bOs), Dm, Ni, 1e-6f, false);   // the output layer's norm is a layer norm
     mulq(0, "out", "out", R(Yout), none, none, Ni);
+    };
+    vk::Graph gstep; G = &gstep;
+    recordStep(resG, Kc, Vc, T, Lk);
+    vk::Graph gnstep;
+    if (guided) { G = &gnstep; recordStep(resGn, Kcn, Vcn, Tn, Lkn); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step\n",
@@ -212,22 +242,27 @@ static int run(const std::string &Rd, int loops) {
     // ---- once per edit: the Perceiver's gist rows = rms(x) * pnorm, and the injection keys ----
     {
         auto a = std::chrono::steady_clock::now();
-        const float *qv = vec("queries");
-        memcpy(resG.map, qv, (size_t)Gn * Dm * 4);
-        gonce.run();
-        float *x = (float *)resG.map; const float *pn = vec("pnorm");
-        for (int g = 0; g < Gn; g++) {
-            double ss = 0;
-            for (int k = 0; k < Dm; k++) ss += (double)x[(size_t)g * Dm + k] * x[(size_t)g * Dm + k];
-            const float r = 1.0f / sqrtf((float)(ss / Dm) + 1e-6f);
-            for (int k = 0; k < Dm; k++) x[(size_t)g * Dm + k] *= r * pn[k];
-        }
+        auto once = [&](vk::Graph &g1, Buf &resG) {
+            const float *qv = vec("queries");
+            memcpy(resG.map, qv, (size_t)Gn * Dm * 4);
+            g1.run();
+            float *x = (float *)resG.map; const float *pn = vec("pnorm");
+            for (int g = 0; g < Gn; g++) {
+                double ss = 0;
+                for (int k = 0; k < Dm; k++) ss += (double)x[(size_t)g * Dm + k] * x[(size_t)g * Dm + k];
+                const float r = 1.0f / sqrtf((float)(ss / Dm) + 1e-6f);
+                for (int k = 0; k < Dm; k++) x[(size_t)g * Dm + k] *= r * pn[k];
+            }
+        };
+        once(gonce, resG);
+        if (guided) once(goncen, resGn);
         printf("prompt, gist and injection keys %.0f ms\n", secsSince(a) * 1000);
         // the Perceiver, the prompt key tables and the prompt bundles are not needed again
         size_t freed = dropTables([](const std::string &n) {
             return !n.compare(0, 3, "p0.") || !n.compare(0, 3, "p1.") || (n.size() > 4 && !n.compare(n.size() - 4, 4, ".ckv"));
         });
         for (auto &b : Xb) { freed += b.size; vk::freeBuf(b); }
+        for (auto &b : Xbn) { freed += b.size; vk::freeBuf(b); }
         printf("freed %.0f MB used only for the prompt\n", freed / 1e6);
     }
 
@@ -270,7 +305,9 @@ static int run(const std::string &Rd, int loops) {
     std::vector<float> xin((size_t)2 * Ni * VIN, 0.0f);
     for (int r = 0; r < Ni; r++) std::copy(refv.begin() + (size_t)r * 128, refv.begin() + (size_t)(r + 1) * 128, xin.begin() + (size_t)(Ni + r) * VIN);
     std::vector<std::pair<std::string, double>> times;
+    vk::Graph *useStep = &gstep;   // which prompt the step runs on
     auto step = [&](float s, const std::vector<float> &x) {
+        vk::Graph &gstep = *useStep;
         modsFor(s);
         for (int r = 0; r < Ni; r++) std::copy(x.begin() + (size_t)r * 128, x.begin() + (size_t)(r + 1) * 128, xin.begin() + (size_t)r * VIN);
         putH(Xin, xin.data(), xin.size());
@@ -281,8 +318,12 @@ static int run(const std::string &Rd, int loops) {
     if (getenv("DRAW")) {
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total))
-            return 1;
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useStep = &gnstep; v = step(s, x); useStep = &gstep; return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         wrf(Rd + "/draw.f32", x.data(), x.size());
         printf("drawing: %.1f s of steps, latent in %s/draw.f32\n", total / 1000, Rd.c_str());
         if (stream) printf("reading blocks from storage: %.1f s in all (alongside the chip); the chip waited for it %zu times\n", tFill, vk::Graph::stalls);
