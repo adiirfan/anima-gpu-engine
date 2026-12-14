@@ -231,7 +231,14 @@ static Buf buf(size_t size) {
     if (t == UINT32_MAX) { fprintf(stderr, "no mappable memory\n"); exit(1); }
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = mr.size; mai.memoryTypeIndex = t;
-    VKC(vkAllocateMemory(C.dev, &mai, nullptr, &r.m));
+    // a desktop card's chip memory that the processor can also map is a small window: when it is full, plain mappable
+    // memory instead (phones share one memory, so this never happens there)
+    if (vkAllocateMemory(C.dev, &mai, nullptr, &r.m) != VK_SUCCESS) {
+        const uint32_t h = memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (h == UINT32_MAX || h == t) { fprintf(stderr, "out of mappable memory (%zu bytes)\n", size); exit(1); }
+        mai.memoryTypeIndex = h;
+        VKC(vkAllocateMemory(C.dev, &mai, nullptr, &r.m));
+    }
     VKC(vkBindBufferMemory(C.dev, r.b, r.m, 0));
     VKC(vkMapMemory(C.dev, r.m, 0, size, 0, &r.map));
     return r;

@@ -87,11 +87,15 @@ static int run(const std::string &Rd, int loops) {
         fclose(f);
     }
     if (!Ni) { fprintf(stderr, "%s/engine.txt missing or bad\n", Rd.c_str()); return 1; }
-    const int hp = PH / 16, wp = PW / 16, Lv = Ni + Lt, Nr = pad128(Lv);
+    // guidance: the negative prompt's reader layers (nctx.f32, its own length) get their own starting rows and step
+    // graph; the rows are sized for the longer prompt, each pass runs only its own real rows
+    const bool guided = drawGuidance() > 1.0f && fexists(Rd + "/nctx.f32");
+    const int Ltn = guided ? (int)(rdf(Rd + "/nctx.f32").size() / (NL * TD)) : 0;
+    const int hp = PH / 16, wp = PW / 16, Lv = Ni + Lt, Lvn = Ni + Ltn, Nr = pad128(std::max(Lv, Lvn));
     if (hp * wp != Ni) { fprintf(stderr, "engine.txt: %d patches but %dx%d\n", Ni, PW, PH); return 1; }
     const bool stream = streamWanted();
     if (stream) streamOf = [](const std::string &n) { int b; char suf[32]; return sscanf(n.c_str(), "b%d.%31s", &b, suf) == 2 ? b : -1; };
-    scratch(std::max(Nr, Lt * NL), F);
+    scratch(std::max(Nr, std::max(Lt, Ltn) * NL), F);
 
     // ---- the prompt rows: from the reader's layers (ctx.f32) when there is no txt.f32 or KTEXT=1 ----
     std::vector<float> txtv;
@@ -107,6 +111,8 @@ static int run(const std::string &Rd, int loops) {
         const size_t freed = dropTables([](const std::string &n) { return n.rfind("tl", 0) == 0 || n.rfind("tr", 0) == 0 || n.rfind("txt.", 0) == 0; });
         printf("freed %.0f MB of prompt tables\n", freed / 1e6);
     } else txtv = rdf(Rd + "/txt.f32");
+    std::vector<float> txtn;
+    if (guided) txtn = fuse(rdf(Rd + "/nctx.f32"), Ltn);
     if (txtv.size() != (size_t)Lt * Dm) { fprintf(stderr, "prompt rows: %zu values, not %d x %d\n", txtv.size(), Lt, Dm); return 1; }
     printf("%dx%d: %d picture + %d prompt rows, %d with padding\n", PW, PH, Ni, Lt, Nr);
 
@@ -130,6 +136,8 @@ static int run(const std::string &Rd, int loops) {
     auto zeroed = [](size_t bytes) { Buf b = vk::buf(bytes); memset(b.map, 0, bytes); return b; };
     Buf res0 = zeroed((size_t)Nr * Dm * 4), res = vk::buf((size_t)Nr * Dm * 4);
     memcpy((float *)res0.map + (size_t)Ni * Dm, txtv.data(), txtv.size() * 4);
+    Buf res0n;
+    if (guided) { res0n = zeroed((size_t)Nr * Dm * 4); memcpy((float *)res0n.map + (size_t)Ni * Dm, txtn.data(), txtn.size() * 4); }
     Buf QKV = vk::buf((size_t)Nr * QKVG * 2), O = vk::buf((size_t)Nr * Dm * 2), Og = vk::buf((size_t)Nr * Dm * 2);
     Buf Hh = vk::buf((size_t)Nr * F * 2), Ximg = zeroed((size_t)Ni * 128 * 2), Yout = vk::buf((size_t)Ni * 128 * 2);
     Buf Qh = zeroed((size_t)NHEADS * Nr * 128 * 2), Kh = zeroed((size_t)KVH * Nr * 128 * 2), Vh = zeroed((size_t)KVH * Nr * 128 * 2);
@@ -151,8 +159,8 @@ static int run(const std::string &Rd, int loops) {
     gemv(wh("tproj"), R(bT), R(wf("tproj.b")), R(bVec), 6 * Dm, Dm, 2);
 
     // ---- graph 2: one step over all rows ----
-    vk::Graph gstep; G = &gstep;
-    copyf(R(res0), R(res), (size_t)Lv * Dm);
+    auto recordStep = [&](Buf &r0, const int Lv) {
+    copyf(R(r0), R(res), (size_t)Lv * Dm);
     {   // picture rows = img_in(x) + bias (fp16 multiply, 128 inputs of which 64 used)
         PCh pc{(uint32_t)Ni, (uint32_t)Dm, 128, 128, 128, (uint32_t)Dm, 0, 0, 0, 1};
         G->add(KERN(gemm_h, 6, sizeof(PCh), {64, 64, 16, 4, 4, 0, 3, 256}), {R(Ximg), R(wh("first")), R(dummy), R(res), R(dummy), R(wf("first.b"))},
@@ -184,6 +192,11 @@ static int run(const std::string &Rd, int loops) {
     }
     rotLn("last", R(res), R(fin, Dm * 4, Dm * 4), R(fin, 0, Dm * 4), Dm, Ni, 1e-5f, true);
     mulq(0, "last", "last", R(Yout), R(dummy), R(dummy), Ni);
+    };
+    vk::Graph gstep; G = &gstep;
+    recordStep(res0, Lv);
+    vk::Graph gnstep;
+    if (guided) { G = &gnstep; recordStep(res0n, Lvn); }
     vk::savePipelines();
     printf("setup: %.1f s rearranging weights, %.1f s building shaders\n", tWeights, tKern);
     printf("loaded and recorded in %.1f s: %.0f MB of weights on the chip, %zu dispatches per step\n",
@@ -227,11 +240,12 @@ static int run(const std::string &Rd, int loops) {
         }
     };
     std::vector<std::pair<std::string, double>> times;
+    vk::Graph *useStep = &gstep;   // which prompt the step runs on
     auto step = [&](float sigma, const std::vector<float> &x) {   // x: Ni x 64 patches -> the velocity, Ni x 64
         h16 *xi = (h16 *)Ximg.map;
         for (int n = 0; n < Ni; n++) for (int k = 0; k < 64; k++) xi[(size_t)n * 128 + k] = (h16)x[(size_t)n * 64 + k];
         modsFor(sigma);
-        runStep(gstep, &times);
+        runStep(*useStep, &times);
         std::vector<float> v((size_t)Ni * 64);
         const h16 *y = (const h16 *)Yout.map;
         for (int n = 0; n < Ni; n++) for (int k = 0; k < 64; k++) v[(size_t)n * 64 + k] = (float)y[(size_t)n * 128 + k];
@@ -249,8 +263,12 @@ static int run(const std::string &Rd, int loops) {
             x[pidx(c, y, xx)] = nz[((size_t)c * h + y) * wd + xx];
         if (sg[0] != 1.0f) for (auto &v : x) v *= sg[0];   // levels starting below 1: the noise scaled to the first
         double total = 0;
-        if (!drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total))
-            return 1;
+        if (guided) drawNeg = [&](const std::vector<float> &x, float s, std::vector<float> &v) {
+            useStep = &gnstep; v = step(s, x); useStep = &gstep; return v.size() == x.size();
+        };
+        const bool drew = drawSteps(x, sg, samp::EULER, [&](const std::vector<float> &x, float s) { return step(s, x); }, nullptr, nullptr, &total);
+        drawNeg = nullptr;
+        if (!drew) return 1;
         std::vector<float> lat((size_t)h * wd * 16);
         for (int c = 0; c < 16; c++) for (int y = 0; y < h; y++) for (int xx = 0; xx < wd; xx++)
             lat[((size_t)y * wd + xx) * 16 + c] = x[pidx(c, y, xx)];
